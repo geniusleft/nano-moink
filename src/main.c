@@ -12,19 +12,8 @@
  *   power     电池 ADC / 深睡 / 唤醒源 / 空闲休眠
  *   ota_web   OTA 双槽升级入口（R1.4.0 起只管固件，页面随固件走）
  *
- * 路由：
- *   GET  /                控制页（内嵌 gzip，R1.4.0 起唯一来源）
- *   GET  /api/info        状态（版本 / 接口 / 面板 / 堆 / 电量 / 客户端数 / 联网）
- *   GET/POST /api/settings 读写设置
- *   GET/POST /api/net     上游 WiFi 列表与热点转发状态（R1.3.5）
- *   GET  /api/scan        扫描附近 WiFi（配网用，阻塞 1~2 s）
- *   GET/POST /api/remote  远程图槽状态 / 立即同步 / 探测清单（R1.4.0）
- *   POST /api/frame       传图
- *   POST /api/upload      ★唯一升级入口（只收 .bin 固件）
- *   GET  /api/ptest       局部黑白快刷自检（R1.4.2，调试用）
- *   POST /api/clear       残影清理
- *   POST /api/reboot      重启设备（GPIO 设置改后由页面调用）
- *   POST /api/factory     恢复出厂
+ * 旧 Web 监听、路由装配及内嵌页面已退出。
+ * 旧 handler 暂留源码，保留其与显示任务的共享实现；不再注册为 HTTP 入口。
  */
 #include <string.h>
 #include <stdlib.h>
@@ -61,15 +50,11 @@
 #include "store.h"
 #include "net_fetch.h"
 
-#include "index_html.h"     /* 由 tools/make_index_header.py 固化，改页必重跑 */
 #include "diag.h"           /* 临时诊断（MOINK_DIAG），定位完置 0 */
 
 static const char *TAG = "main";
 
 #define HOLD_RESET_S    20         /* 长按恢复出厂（R1.3.2：5 s -> 20 s） */
-#define HTTPD_STACK     8192       /* R1.3.1：轮播 list 组装 base64 需要更大栈 */
-#define HTTPD_MAX_URI   32         /* R1.3.1：16 条业务路由 + OTA + captive 兜底约 19 个，
-                                       默认 8 会满（ESP_ERR_HTTPD_HANDLERS_FULL → abort 循环） */
 
 /* ---------------- 按键识别参数（R1.3.2） ----------------
    BTN_SAMPLE_MS 采样周期；BTN_DEBOUNCE_N 次一致才认电平变化（60 ms 消抖）。
@@ -230,34 +215,6 @@ void diag_req(const char *uri)
     (void)uri;
 #endif
 }
-
-static esp_err_t page_handler(httpd_req_t *req)
-{
-    diag_req("GET /");
-    power_activity();
-
-    /* R1.4.0：页面只有内嵌这一份（web 分区已从分区表删除）。
-       浏览器缓存会让人误判「没生效」——必须禁缓存。 */
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-
-    /* 页面以 gzip 内嵌（238 KB -> ~55 KB）。手机浏览器都会发 Accept-Encoding: gzip；
-       真遇到不支持的客户端就明说，别发一堆它解不开的二进制。 */
-    char enc[64];
-    bool gz_ok = false;
-    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", enc, sizeof(enc)) == ESP_OK)
-        gz_ok = (strstr(enc, "gzip") != NULL);
-    if (!gz_ok) {
-        return httpd_resp_sendstr(req,
-            "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<p style='font:16px/1.7 -apple-system,sans-serif;padding:28px'>"
-            "此页面需要浏览器支持 gzip 压缩，请用手机自带浏览器或 Chrome / Safari 打开。");
-    }
-    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-    DIAG_E(TAG, "page gz %u B (raw %u)", index_html_gz_len, index_html_raw_len);
-    return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
-}
-
 
 /* ---------------- /api/info ---------------- */
 
@@ -1258,80 +1215,6 @@ static esp_err_t options_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* ---------------- HTTP 服务器 ---------------- */
-
-static httpd_handle_t start_server(void)
-{
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    /* 默认是精确匹配，OPTIONS * 通配路由永远不触发 → 跨源预检 404 →
-       离线/本地页面的上传被浏览器拦截。启用通配匹配后预检正常。 */
-    cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.stack_size = HTTPD_STACK;
-    cfg.max_uri_handlers = HTTPD_MAX_URI;
-    /* ★ 容量账（R1.4.2 重算）：帧数据改流式后 post-net 堆约 180 KB（改前 71 KB）。
-       每条 TCP 按 (TCP_SND_BUF + TCP_WND) = 11.5 KB 计（5760 + 5760），
-       10 条满配约 115 KB —— 但这是「10 条同时满载」的上界，实际只有上传那 1 条会跑满，
-       其余只是空闲长连接（keep-alive 5 s 自动关）。
-       为什么要 10：一部手机开页面 + 若干 XHR + 心跳会占 3~4 条，8 条时第二部手机
-       只能靠 lru_purge 抢别人正在用的 socket，表现就是「连不上」。
-       LWIP_MAX_SOCKETS=16，留 ~6 条给 DNS / 远程抓图 / NAPT，仍有余量。 */
-    cfg.max_open_sockets = 10;
-    cfg.lru_purge_enable = true;
-    cfg.recv_wait_timeout = 10;
-    cfg.send_wait_timeout = 10;
-    /* ★ 「刷新几次就打不开」的治本项：浏览器每开一次页面会新建 4~6 条连接，
-       每条关闭后还要在 TIME_WAIT 挂 2xMSL，PCB 一旦堆到 LWIP_MAX_ACTIVE_TCP
-       就再也建不了新连接。开长连接复用后，一次加载只建 2~3 条，idle 5 s 到点自关。 */
-    cfg.keep_alive_enable = true;
-    cfg.keep_alive_idle = 5;
-    cfg.keep_alive_interval = 3;
-    cfg.keep_alive_count = 2;
-
-    httpd_handle_t server = NULL;
-    if (httpd_start(&server, &cfg) != ESP_OK) {
-        ESP_LOGE(TAG, "httpd_start failed");
-        return NULL;
-    }
-
-    httpd_uri_t routes[] = {
-        { .uri = "/",               .method = HTTP_GET,    .handler = page_handler,         .user_ctx = NULL },
-        { .uri = "/api/ptest",      .method = HTTP_GET,    .handler = ptest_handler,        .user_ctx = NULL },
-        { .uri = "/api/time",        .method = HTTP_GET,    .handler = time_handler,         .user_ctx = NULL },
-        { .uri = "/api/time",        .method = HTTP_POST,   .handler = time_handler,         .user_ctx = NULL },
-        { .uri = "/api/weather",     .method = HTTP_GET,    .handler = weather_handler,      .user_ctx = NULL },
-        { .uri = "/api/screen",      .method = HTTP_GET,    .handler = screen_handler,       .user_ctx = NULL },
-        { .uri = "/api/screen",      .method = HTTP_POST,   .handler = screen_handler,       .user_ctx = NULL },
-        { .uri = "/api/info",       .method = HTTP_GET,    .handler = info_handler,         .user_ctx = NULL },
-        { .uri = "/api/settings",   .method = HTTP_GET,    .handler = settings_get_handler, .user_ctx = NULL },
-        { .uri = "/api/settings",   .method = HTTP_POST,   .handler = settings_post_handler,.user_ctx = NULL },
-        { .uri = "/api/net",        .method = HTTP_GET,    .handler = net_get_handler,      .user_ctx = NULL },
-        { .uri = "/api/net",        .method = HTTP_POST,   .handler = net_post_handler,     .user_ctx = NULL },
-        { .uri = "/api/scan",       .method = HTTP_GET,    .handler = scan_get_handler,     .user_ctx = NULL },
-        { .uri = "/api/remote",     .method = HTTP_GET,    .handler = remote_get_handler,   .user_ctx = NULL },
-        { .uri = "/api/remote",     .method = HTTP_POST,   .handler = remote_post_handler,  .user_ctx = NULL },
-        { .uri = "/api/frame",      .method = HTTP_POST,   .handler = frame_upload_handler, .user_ctx = NULL },
-        { .uri = "/api/carousel/clear", .method = HTTP_POST, .handler = clear_carousel_handler, .user_ctx = NULL },
-        { .uri = "/api/carousel/list",  .method = HTTP_GET,  .handler = carousel_list_handler,  .user_ctx = NULL },
-        { .uri = "/api/carousel/delete",.method = HTTP_POST, .handler = carousel_delete_handler,.user_ctx = NULL },
-        { .uri = "/api/carousel/full",  .method = HTTP_GET,  .handler = carousel_full_handler,  .user_ctx = NULL },
-        { .uri = "/api/carousel/show",  .method = HTTP_POST, .handler = carousel_show_handler,  .user_ctx = NULL },
-        { .uri = "/api/clear",      .method = HTTP_POST,   .handler = clear_handler,        .user_ctx = NULL },
-        { .uri = "/api/reboot",     .method = HTTP_POST,   .handler = reboot_handler,       .user_ctx = NULL },
-        { .uri = "/api/factory",    .method = HTTP_POST,   .handler = factory_handler,      .user_ctx = NULL },
-        { .uri = "*",               .method = HTTP_OPTIONS,.handler = options_handler,      .user_ctx = NULL },
-    };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-        if (httpd_register_uri_handler(server, &routes[i]) != ESP_OK) {
-            ESP_LOGE(TAG, "register %s %d failed", routes[i].uri, routes[i].method);
-        }
-    }
-
-    ota_web_register(server);
-
-    /* 门户探测和兜底重定向已退出；旧业务路由与 OTA 留待后续分轮处理。 */
-    return server;
-}
-
 /* ---------------- 任务 ---------------- */
 
 static void frame_task(void *arg)
@@ -1690,9 +1573,7 @@ void app_main(void)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
              (unsigned)esp_get_minimum_free_heap_size());
 
-    if (start_server() == NULL) {
-        ESP_LOGE(TAG, "HTTP server failed to start");
-    }
+    /* 旧 Web 不再启动监听；保留 frame/显示任务及 OTA 确认，后续轮次分别处理。 */
 
     /* R1.4.3-21：开机等 STA 建链后取一次天气 —— 复用页面「取天气」那个任务，
        只多传一个等待时长。看板节奏开着时 screen_task 自己会取；按键唤醒不取。 */
