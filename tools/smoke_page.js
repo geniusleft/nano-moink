@@ -449,23 +449,29 @@ ok("R1.5.0 固件侧：六类硬件编译期固定（board_variant.h；FPC 12月
    && settingsH.indexOf("GPIO_PRESET_") < 0 && settingsH.indexOf("PIN_SELF_LOCK") < 0
    && settingsC.indexOf("s_board_pins") >= 0
    && epdDrvC.indexOf("settings_pins()") >= 0 && epdDrvC.indexOf("EPD_PIN_") < 0);
-ok("R1.3.6 固件侧：自锁改由供电判据决定 + /api/reboot + 无 a1_mode",
+ok("共享自锁：启动仍由供电判据决定，无旧 a1_mode",
    mainC.indexOf("power_lock_gpio_init();") >= 0
    && mainC.indexOf("power_lock_boot();") >= 0
    && mainC.indexOf("gpio_set_level((gpio_num_t)PIN_SELF_LOCK, 1);") < 0
-   && mainC.indexOf('"/api/reboot"') >= 0 && mainC.indexOf("epd_set_a1_mode") < 0);
+   && mainC.indexOf("epd_set_a1_mode") < 0);
 ok("R1.5.0 固件：FPC 老排线 = 冷启动认按键 + 200ms USB 轮询，仅该变体编译",
    powerC.indexOf("#if MOINK_FPC_OLD") >= 0
    && powerC.indexOf("#define USB_MV_THRESHOLD  4500") >= 0
    && powerC.indexOf("#define USB_HITS_NEED     3") >= 0
    && powerC.indexOf("MOINK_PIN_SELF_LOCK, s_lock_want ? 1 : 0") >= 0
    && powerC.indexOf("#if MOINK_HAS_SELF_LOCK") >= 0
-   && mainC.indexOf("#if MOINK_FPC_OLD") >= 0
+   && mainC.indexOf("power_usb_monitor_start();") >= 0
+   && /void power_usb_monitor_start\(void\)\s*\{\s*#if MOINK_FPC_OLD/.test(powerC)
+   && powerC.indexOf("#define USB_POLL_US       200000") >= 0
+   && powerC.indexOf("esp_timer_start_periodic(s_usb_timer, USB_POLL_US);") >= 0
+   && powerC.indexOf("if (++s_usb_hits >= USB_HITS_NEED)") >= 0
+   && powerC.indexOf("power_lock_release();") >= 0
    && powerC.indexOf("usb_poll_cb") >= 0
    && powerC.indexOf("MOINK_PIN_WAKE") >= 0);
-ok("R1.5.0 固件：无自锁变体不编自锁/轮询，关机强制改深睡，重启走 esp_restart",
+ok("共享无自锁板型：无自锁/轮询，旧设置归一与 LED 保留",
    powerC.indexOf("bool power_self_locked(void) { return false; }") >= 0
-   && powerC.indexOf("restart via esp_restart") >= 0
+   && powerC.indexOf("void power_usb_monitor_start(void) {}") >= 0
+   && powerC.indexOf("#else /* !MOINK_HAS_SELF_LOCK") >= 0
    && settingsC.indexOf("if (!MOINK_HAS_SELF_LOCK) s_cfg.timeout_action = SETT_ACTION_SLEEP;") >= 0
    && settingsC.indexOf("if (!MOINK_HAS_SELF_LOCK) v = SETT_ACTION_SLEEP;") >= 0
    && mainC.indexOf("settings_set_gpio") < 0 && mainC.indexOf('"line_v"') < 0
@@ -488,15 +494,19 @@ ok("PR #18 按键反馈灯：飞线版 GPIO8；新整合板走 GPIO2 系统 LED�
    && statusLedC.indexOf("LED_PIN         MOINK_PIN_LED") >= 0
    && statusLedC.indexOf("LED_PIN         MOINK_PIN_KEY_LED") >= 0
    && statusLedC.indexOf("LED_KEY_US      100000") >= 0);
-ok("Issue #15 软重启按上电处理：RTC 标记防止误判定时唤醒（任何 sleep_s）",
+ok("共享历史 RTC 标记：启动仍消费并清零，不生成新的软重启标记",
    powerC.indexOf("SOFT_RESTART_MAGIC") >= 0
    && powerC.indexOf("RTC_DATA_ATTR static uint32_t s_soft_restart_magic") >= 0
    && powerC.indexOf("bool power_take_soft_restart(void)") >= 0
-   && (powerC.split("s_soft_restart_magic = SOFT_RESTART_MAGIC").length - 1) >= 2
+   && powerC.indexOf("s_soft_restart_magic = 0;") >= 0
+   && powerC.indexOf("s_soft_restart_magic = SOFT_RESTART_MAGIC") < 0
    && powerH.indexOf("bool power_take_soft_restart(void);") >= 0
    && mainC.indexOf("if (power_take_soft_restart())") >= 0
-   && mainC.indexOf("s_wake_src  = WAKE_SRC_POWER_ON;") >= 0
-   && mainC.indexOf("power_set_auto_wake(s_wake_src == WAKE_SRC_TIMER && settings_get()->sleep_s != 0)") >= 0);
+   && mainC.indexOf("s_wake_src  = WAKE_SRC_POWER_ON;") >= 0);
+ok("P0 主控深睡与旧主动重启、空闲和完成回睡入口退出",
+   !/\b(?:esp_deep_sleep_[a-z_]+|esp_sleep_enable_[a-z_]+|esp_restart|power_restart|power_enter_deep_sleep|power_should_sleep)\s*\(/.test(powerC)
+   && !/\b(?:idle_monitor_task|power_restart|power_enter_deep_sleep|power_should_sleep|power_auto_work_done)\s*\(/.test(mainC)
+   && !/\bpower_auto_work_done\s*\(/.test(fs.readFileSync(path.join(__dirname, "..", "src", "screen.c"), "utf8")));
 // P0 已退出应用 OTA；旧页面资产检查不再要求固件提供上传或确认实现。
 ok("P0 应用 OTA 实现与启动/构建引用已退出",
    !fs.existsSync(path.join(__dirname, "..", "src", "ota_web.c"))
@@ -641,24 +651,25 @@ const storeC = fs.readFileSync(path.join(__dirname, "..", "src", "store.c"), "ut
 const storeH = fs.readFileSync(path.join(__dirname, "..", "src", "store.h"), "utf8");
 const contract = fs.readFileSync(path.join(__dirname, "..", "docs", "CONTRACT.md"), "utf8");
 
-ok("R1.3.0 固件侧：4 条轮播路由注册",
-   mainC.indexOf('"/api/carousel/list"') >= 0 && mainC.indexOf('"/api/carousel/full"') >= 0
-   && mainC.indexOf('"/api/carousel/delete"') >= 0 && mainC.indexOf('"/api/carousel/clear"') >= 0);
-ok("R1.3.0 固件侧：max_uri_handlers=32（修 HANDLERS_FULL abort 循环）",
-   mainC.indexOf("#define HTTPD_MAX_URI   32") >= 0
-   && mainC.indexOf("cfg.max_uri_handlers = HTTPD_MAX_URI") >= 0);
-ok("R1.3.0 固件侧：httpd 任务栈 8192",
-   mainC.indexOf("#define HTTPD_STACK     8192") >= 0);
+ok("P0 旧轮播 Web 路由退出，共享 store 仍在构建与启动路径",
+   !/\.uri\s*=\s*"\/api\/carousel\//.test(mainC)
+   && componentCmake.indexOf('"store.c"') >= 0
+   && mainC.indexOf("store_init();") >= 0);
+ok("P0 旧 HTTP 路由容量配置退出，无路由注册",
+   !/\bHTTPD_MAX_URI\b|max_uri_handlers|\bhttpd_register_uri_handler\s*\(/.test(mainC));
+ok("P0 旧 HTTP 服务栈配置与监听退出",
+   !/\bHTTPD_STACK\b|\bhttpd_start\s*\(/.test(mainC));
 ok("R1.3.0 固件侧：/api/frame query save / noshow / tlen",
    frameC.indexOf('"save"') >= 0 && frameC.indexOf('"noshow"') >= 0
    && frameC.indexOf('"tlen"') >= 0
    && frameC.indexOf("bool want_save = false, want_show = true, want_remote = false;") >= 0);
 
 /* ---- R1.4.0：远程图槽 + 实验 120Hz ---- */
-ok("R1.4.0 固件侧：远程图槽（net_fetch.c / /api/remote / save=remote）",
+ok("共享远程图槽：保留实现、流式帧和显示消费者，不要求旧 Web 路由",
    fs.existsSync(path.join(__dirname, "..", "src", "net_fetch.c"))
    && fs.existsSync(path.join(__dirname, "..", "src", "net_fetch.h"))
-   && mainC.indexOf('"/api/remote"') >= 0
+   && componentCmake.indexOf('"net_fetch.c"') >= 0
+   && fs.readFileSync(path.join(__dirname, "..", "src", "net_fetch.c"), "utf8").indexOf("frame_blob_commit_display(w, h)") >= 0
    && frameC.indexOf('"remote"') >= 0
    && mainC.indexOf("net_fetch_display()") >= 0
    && mainC.indexOf("net_upload_remote(") === -1 /* 只在 frame.c 调，main 不该直接调 */);
@@ -756,10 +767,12 @@ ok("R1.3.2 固件侧：carousel_show 刷屏成功后才推进 cur（carousel_nex
    mainC.indexOf("if (frame_display_slot(slot) != 0)") >= 0
    && mainC.indexOf("store_meta_set(count, slot);") >= 0
    && mainC.indexOf("carousel_show((cur + 1) % count);") >= 0);
-ok("预览窗口「显示到屏幕」：页面按钮 + 固件 /api/carousel/show 经显示队列切图",
+ok("共享显示队列：保留历史页面按钮资产和串行切图，不要求旧 Web 路由",
    page.indexOf('id="prevShow"') >= 0
    && page.indexOf('/api/carousel/show?slot=') >= 0
-   && mainC.indexOf('"/api/carousel/show"') >= 0
+   && mainC.indexOf("case UI_EV_CAROUSEL_SHOW:") >= 0
+   && mainC.indexOf("carousel_show(m.slot);") >= 0
+   && mainC.indexOf('xTaskCreate(display_task, "display"') >= 0
    && mainC.indexOf("ui_post_msg(UI_EV_CAROUSEL_SHOW, slot)") >= 0
    && mainC.indexOf("sizeof(ui_msg_t)") >= 0);
 ok("R1.3.2 页面：设备信息显示「本次唤醒」",
@@ -780,10 +793,12 @@ ok("R1.3.3 固件侧：超时动作（休眠 / 关机）可配",
    && settingsH.indexOf("timeout_action") >= 0
    && mainC.indexOf("settings_set_timeout_action") >= 0
    && mainC.indexOf("settings_set_wake_show") >= 0);
-ok("R1.3.3/R1.5.0 固件侧：关机 = 拉低自锁脚 GPIO2（有自锁硬件才编译）",
+ok("共享供电安全：保留自锁释放，旧空闲关机不再调用",
    powerC.indexOf("void power_self_lock_off(void)") >= 0
    && powerC.indexOf("gpio_set_level((gpio_num_t)MOINK_PIN_SELF_LOCK, 0)") >= 0
-   && mainC.indexOf("power_self_lock_off();") >= 0);
+   && powerC.indexOf("void power_lock_release(void)") >= 0
+   && powerC.indexOf("gpio_hold_dis((gpio_num_t)MOINK_PIN_SELF_LOCK)") >= 0
+   && mainC.indexOf("power_self_lock_off();") < 0);
 ok("R1.3.3 固件侧：定时唤醒自动切图（默认开）",
    settingsC.indexOf(".wake_show   = 1") >= 0
    && mainC.indexOf("s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show") >= 0
@@ -1157,8 +1172,8 @@ ok("P0 旧页面嵌入生成链及构建引用已退役",
    && !/\bindex_html(?:_gz|_raw_len)?\b|index_html\.h/.test(mainC + componentCmake)
    && mainC.indexOf('Content-Encoding", "gzip') < 0);
 
-// FB-030：一台设备连着时第二台连不上 —— 多站共存 / 连接位放宽（R1.4.2）
-ok("FB-030 多站共存：WiFi 8/16/16 + BA 6、AP 6 站、httpd 10 条",
+// P0 退出 AP/Web；共享 STA 缓冲预算不能随旧连接容量断言一起丢失。
+ok("共享 STA 缓冲预算：WiFi 8/16/16 + BA 6 保留",
    /^CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8$/m.test(sdkconfig)
    && /^CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16$/m.test(sdkconfig)
    && /^CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16$/m.test(sdkconfig)
@@ -1166,12 +1181,13 @@ ok("FB-030 多站共存：WiFi 8/16/16 + BA 6、AP 6 站、httpd 10 条",
    && /^CONFIG_ESP_WIFI_RX_BA_WIN=6$/m.test(sdkconfig)
    /* 两处 sdkconfig 必须同值：CMakeCache 指 sdkconfig.moink，重建 build 目录才读 defaults */
    && /^CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16$/m.test(sdkDefaults)
-   && /^CONFIG_ESP_WIFI_TX_BA_WIN=6$/m.test(sdkDefaults)
-   && netifAp.indexOf("#define AP_MAX_CONN 6") >= 0
-   && mainC.indexOf("cfg.max_open_sockets = 10;") >= 0
-   /* 非正常掉线要留 reason（生产日志级别 ERROR，LOGI 被裁） */
-   && netifAp.indexOf("dropped (reason %u)") >= 0
-   && netifAp.indexOf("ESP_LOGE(TAG, \"station \" MACSTR \" dropped") >= 0);
+   && /^CONFIG_ESP_WIFI_TX_BA_WIN=6$/m.test(sdkDefaults));
+ok("P0 AP 网卡/配置退出，共享 STA 初始化与断线通知保留",
+   !/\besp_netif_create_default_wifi_ap\s*\(|\bWIFI_IF_AP\b|\bAP_MAX_CONN\b/.test(netifAp)
+   && netifAp.indexOf("esp_wifi_set_mode(WIFI_MODE_STA)") >= 0
+   && netifAp.indexOf("WIFI_EVENT_STA_DISCONNECTED") >= 0
+   && netifAp.indexOf("s_last_reason = (int)e->reason;") >= 0
+   && netifAp.indexOf("if (s_sta_done) xSemaphoreGive(s_sta_done);") >= 0);
 
 // 2026-11-17 页面调整：圆角 / 拍立得装饰对象 / 日期右下 / 图标单色 / 贴纸变形
 ok("2026-11-17 圆角：细边框与拍立得 3mm、拼图 5mm、胶片方形齿孔",
@@ -1220,12 +1236,13 @@ ok("2026-11-29 上传状态闭环：200 只代表「已送达」，刷完靠轮�
    && js.indexOf("if (mySeq === upSeq){") >= 0
    && js.indexOf('msg("已刷新完成"') >= 0);
 
-ok("2026-11-29 固件侧不再无限等锁，长操作自我钉住空闲超时",
+ok("共享帧锁：有限等待、busy 成对保护和显示状态保留",
    frameC.indexOf("#define FB_LOCK_WAIT_MS 20000") >= 0
    && frameC.indexOf("power_busy_begin()") >= 0
    && frameC.indexOf("bool frame_displaying(void)") >= 0
    && powerC.indexOf("void power_busy_begin(void)") >= 0
-   && powerC.indexOf("if (s_busy) return false;") >= 0
+   && frameC.indexOf("power_busy_end()") >= 0
+   && powerC.indexOf("void power_busy_end(void)") >= 0
    && frameC.indexOf("xSemaphoreTake(s_fb_mutex, portMAX_DELAY)") < 0);
 
 ok("2026-11-29 清残影改后台执行（202），/api/info 暴露 disp / clearing",
@@ -1340,7 +1357,7 @@ ok("R1.4.2 驱动：BUSY 改等下降沿（删掉固定 14 s 猜时间）+ SPI 4
       整帧 106 KB 在 4 MHz 只有 0.21 s，相对 10~40 s 的波形无意义。 */
    && epdDrvC.indexOf("#define SPI_HZ        4000000") >= 0);
 
-ok("R1.4.2 局部快刷：自定义 LUT + 整行带宽 + 2bit 动作位 + ptest 入口",
+ok("共享局部快刷：LUT、整行带宽、动作位及 A1 自检保留，旧 ptest 路由退出",
    epdDrvC.indexOf("part_lut_build_bw") >= 0
    && epdDrvC.indexOf("epd_cmd(0x20, s_part_lut, sizeof(s_part_lut))") >= 0
    && epdDrvC.indexOf("int epd_partial_apply(epd_partial_row_fn fn, void *ctx)") >= 0
@@ -1354,7 +1371,9 @@ ok("R1.4.2 局部快刷：自定义 LUT + 整行带宽 + 2bit 动作位 + ptest 
    && epdDrvC.indexOf("epd_partial_set_frames") >= 0
    && epdDrvH.indexOf("int epd_partial_apply(epd_partial_row_fn fn, void *ctx)") >= 0
    && mainC.indexOf("frame_partial_selftest") >= 0
-   && mainC.indexOf('{ .uri = "/api/ptest"') >= 0
+   && !/\.uri\s*=\s*"\/api\/ptest"/.test(mainC)
+   && frameC.indexOf("int frame_partial_selftest(void)") >= 0
+   && frameC.indexOf("epd_partial_selftest(invert)") >= 0
    /* 局部刷是 A1 专属，A0 必须明确拒绝 */
    && epdDrvC.indexOf("if (!s_prof->linear) return -1;") >= 0);
 
