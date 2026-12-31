@@ -1,7 +1,7 @@
 /*
  * 墨印 · MoInk — 固件主装配（R 系列，重构版）
  *
- * 职责一句话：固件只做「热点 / 可选 STA 联网 / 接收 / 刷图 / 休眠 / 唤醒 / OTA」，
+ * 职责一句话：保留已有 STA、图片显示及电源底座；AP、旧 Web、应用 OTA 已退出。
  * 画面全部由页面在浏览器里合成。没有固件端图像处理、没有拉图、没有云端协议。
  *
  * 模块分工：
@@ -10,7 +10,6 @@
  *   netif_ap  共享 STA 初始化与连接任务（AP / 门户 / NAPT 已退出）
  *   frame     帧接收（16B 头 + CRC16 校验）+ 显示触发
  *   power     电池 ADC / 深睡 / 唤醒源 / 空闲休眠
- *   ota_web   OTA 双槽升级入口（R1.4.0 起只管固件，页面随固件走）
  *
  * 旧 Web 监听、路由装配及内嵌页面已退出。
  * 旧 handler 暂留源码，保留其与显示任务的共享实现；不再注册为 HTTP 入口。
@@ -46,7 +45,6 @@
 #include "frame.h"
 #include "power.h"
 #include "status_led.h"
-#include "ota_web.h"
 #include "store.h"
 #include "net_fetch.h"
 
@@ -1573,7 +1571,7 @@ void app_main(void)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
              (unsigned)esp_get_minimum_free_heap_size());
 
-    /* 旧 Web 不再启动监听；保留 frame/显示任务及 OTA 确认，后续轮次分别处理。 */
+    /* 旧 Web 不再启动监听；frame/显示任务继续保留。 */
 
     /* R1.4.3-21：开机等 STA 建链后取一次天气 —— 复用页面「取天气」那个任务，
        只多传一个等待时长。看板节奏开着时 screen_task 自己会取；按键唤醒不取。 */
@@ -1614,7 +1612,7 @@ void app_main(void)
         ESP_LOGI(TAG, "button wake: keep last frame, skip auto render");
     }
 
-    ota_web_confirm();
+    /* 应用 OTA 已退出，不再启动取消回滚的确认任务；USB ROM 刷写与物理分区保持原样。 */
 
     ESP_LOGI(TAG, "ready: STA initialized, AP retired (heap %lu)",
              (unsigned long)esp_get_free_heap_size());
