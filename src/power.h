@@ -5,13 +5,9 @@
 #include <stdbool.h>
 
 /*
- * 电源管理：电池 ADC 粗测、深睡 / 唤醒源、空闲休眠判定。
+ * 电源管理：保留电池 ADC、板型自锁安全与历史唤醒来源查询；主控深睡已退出。
  *
- * 休眠策略：
- *   - sleep_s = 空闲无活动后深睡的超时（0 = 不休眠）。
- *   - wake_s  = 定时自动唤醒间隔（0 = 关闭）。
- *   - 定时唤醒后进入「等人的窗口」：默认 AUTO_WAKE_WINDOW_S 秒内若无活动则回睡，
- *     有上传活动则按正常 sleep_s 续命。
+ * 历史空闲/档期接口暂留兼容，不能重新启用主控深睡；面板休眠不受影响。
  */
 
 /* 配置唤醒键输入 + 电池 ADC。 */
@@ -23,10 +19,7 @@ void power_activity(void);
 /* 本次是否为定时器唤醒（决定是否套用短窗口）。 */
 void power_set_auto_wake(bool v);
 
-/* R1.4.3-15：定时唤醒的自动任务（看板重绘 / 轮播切图）完成后调用——
-   把空闲计时直接拨到超时，idle_monitor 下一秒就回睡，不再干等 3 分钟窗口。
-   内部自检 s_auto_wake：按键/上电唤醒下是空操作。期间任何 HTTP/按键活动
-   调 power_activity() 会重置计时，用户在线时不会被踢去睡觉。 */
+/* 历史自动任务完成标记；活动调用已移除，保留旧状态兼容，不再有回睡消费者。 */
 void power_auto_work_done(void);
 
 /* R1.4.3-17：按键唤醒不刷新也不重置节奏 —— 记下「原定下次刷新的剩余档期」，
@@ -39,12 +32,10 @@ void power_schedule_reset(void);
 /* 当前唤醒原因位图（esp_sleep_get_wakeup_causes()）。 */
 uint32_t power_wakeup_causes(void);
 
-/* Issue #15：软重启标记。power_restart() 在重启前置 RTC 魔数；app_main 判完唤醒源后
-   立刻调用本函数取走（读后清零）。返回 true 时必须强制按 WAKE_SRC_POWER_ON 处理，
-   防止 100 ms 定时唤醒模拟的软重启被当成定时唤醒（180 s 强制深睡 / 自动切图 / 立即回睡）。 */
+/* 消费并清除历史软重启 RTC 标记；旧主动重启已停用，不再生成新标记。 */
 bool power_take_soft_restart(void);
 
-/* 空闲是否已超时，应进入深睡。 */
+/* 兼容查询：主控深睡已退出，恒为 false。 */
 bool power_should_sleep(void);
 
 /* 长阻塞操作（整屏刷新 / 清残影）期间把自己钉住：计数 >0 时空闲超时一律不触发。
@@ -52,11 +43,10 @@ bool power_should_sleep(void);
 void power_busy_begin(void);
 void power_busy_end(void);
 
-/* 设唤醒源并进入深睡（不返回）。 */
+/* 兼容入口：显式记录主控深睡已退出并返回，不改 WiFi/自锁电平。 */
 void power_enter_deep_sleep(void);
 
-/* R1.3.3：超时动作 = 关机 —— 释放自锁脚（GPIO2 拉低）让 MOS 断电，正常不返回。
-   无自锁电路时拉低无效，1 s 后退回深睡，避免设备空转。 */
+/* 释放自锁电池通路；外部供电或无自锁板型绝不再兜底进入主控深睡。 */
 void power_self_lock_off(void);
 
 /* 电池电压 mV 粗测（分压 1M:1M，×2.0；满量程需按板实测标定）。 */
@@ -88,9 +78,7 @@ bool power_lock_boot(void);
 /* 释放自锁（切断电池通路，改由 USB 供电）。可重入。 */
 void power_lock_release(void);
 
-/* ★ 2026-11-17：软重启（替代 esp_restart）。
-   系统复位会把自锁脚输出清零 → 电池供电当场失电。改用「hold 自锁 + 深睡 +
-   定时唤醒」复位，自锁电平由 LP 域跨复位保持。所有主动重启都必须走这里。 */
+/* 旧主动重启已停用：显式记录拒绝，不用深睡或 esp_restart 替代，不修改自锁。 */
 void power_restart(void);
 
 /* 当前是否处于自锁（电池供电）状态。 */

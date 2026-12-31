@@ -9,7 +9,7 @@
  *   settings  持久化：面板 / 翻转 / GPIO 引脚 / 休眠 / 唤醒 / 热点凭据 / 上游 WiFi 列表
  *   netif_ap  共享 STA 初始化与连接任务（AP / 门户 / NAPT 已退出）
  *   frame     帧接收（16B 头 + CRC16 校验）+ 显示触发
- *   power     电池 ADC / 深睡 / 唤醒源 / 空闲休眠
+ *   power     电池 ADC / 自锁安全 / 历史唤醒源（主控深睡与旧主动重启已退出）
  *
  * 旧 Web 监听、路由装配及内嵌页面已退出。
  * 旧 handler 暂留源码，保留其与显示任务的共享实现；不再注册为 HTTP 入口。
@@ -52,7 +52,7 @@
 
 static const char *TAG = "main";
 
-#define HOLD_RESET_S    20         /* 长按恢复出厂（R1.3.2：5 s -> 20 s） */
+#define HOLD_RESET_S    20         /* 旧长按动作识别阈值；恢复出厂/重启已停用 */
 
 /* ---------------- 按键识别参数（R1.3.2） ----------------
    BTN_SAMPLE_MS 采样周期；BTN_DEBOUNCE_N 次一致才认电平变化（60 ms 消抖）。
@@ -907,12 +907,9 @@ static esp_err_t screen_handler(httpd_req_t *req)
 
 static esp_err_t factory_handler(httpd_req_t *req)
 {
-    settings_factory_reset();
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "OK");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    power_restart();
-    return ESP_OK;
+    /* 旧恢复出厂依赖主动重启；不可先修改设置再把未执行的重启报成成功。 */
+    ESP_LOGE(TAG, "legacy factory-reset/restart retired");
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "factory reset/restart retired");
 }
 
 /* R1.3.0：清空轮播（只清元数据，不擦 flash，槽位留待下次写入覆盖）。 */
@@ -1189,17 +1186,11 @@ static esp_err_t carousel_show_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "OK");
 }
 
-/* R1.2.2：改 GPIO 后由页面调用 —— SPI 总线与 ADC 通道只能在启动时按引脚
-   初始化，因此引脚生效的唯一途径是重启。先应答再重启，避免页面收不到 200。 */
+/* 旧 Web handler 暂留源码，但不再执行复用深睡的主动重启。 */
 static esp_err_t reboot_handler(httpd_req_t *req)
 {
-    power_activity();
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "OK rebooting");
-    ESP_LOGW(TAG, "reboot requested by page");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    power_restart();
-    return ESP_OK;
+    ESP_LOGE(TAG, "legacy restart retired");
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "restart retired");
 }
 
 /* ---------------- CORS 预检（离线客户端走 file://） ---------------- */
@@ -1244,36 +1235,6 @@ static void diag_hb_task(void *arg)
     }
 }
 #endif
-
-static void idle_monitor_task(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!power_should_sleep()) continue;
-
-        const moink_settings_t *st = settings_get();
-        /* R1.3.6：老排线在电池供电下禁止休眠。
-           深睡期间插 USB，芯片没有能力发现（C3 的 ULP 访问不到 SAR ADC），
-           而 GPIO2 被 hold 在高电平、MOS 一直导通 ⇒ 5 V 会持续倒灌电池。
-           既然不能安全休眠，就按「关机」处理：释放自锁断电。
-           USB 供电（未自锁）时不拦 —— 此时电池已隔离，睡下去也安全。
-           新排线（CH213K 反向阻断）不受此限。 */
-#if MOINK_FPC_OLD
-        /* FPC 老排线：电池供电下禁止休眠（休眠中插 USB 无法发现倒灌）→ 按关机处理 */
-        bool no_sleep = power_self_locked();
-#else
-        bool no_sleep = false;
-#endif
-
-        /* 超时动作：有自锁硬件可选关机（释放自锁断电）；无自锁硬件恒为休眠。
-           两条路径都不返回。 */
-        if (st->timeout_action == SETT_ACTION_OFF || no_sleep) {
-            power_self_lock_off();
-        }
-        power_enter_deep_sleep();
-    }
-}
 
 /* R1.3.0 轮播：切到第 slot 张（读 store 槽并整屏显示）。越界或空槽时无动作。
    R1.3.2：只在 display_task 里调用，与按键采样彻底解耦。
@@ -1344,12 +1305,6 @@ static void display_task(void *arg)
             break;
         }
         power_activity();
-        /* R1.4.3-15：定时唤醒的自动切图完成 → 立即允许回睡。
-           必须放在 power_activity() 之后：activity 会重置空闲计时，
-           完成标记要在它后面拨满才有效；期间有 HTTP 请求会再次重置，
-           用户在线时不会被踢去睡觉。 */
-        if (m.ev == UI_EV_CAROUSEL_NEXT && s_wake_src == WAKE_SRC_TIMER)
-            power_auto_work_done();
     }
 }
 
@@ -1359,7 +1314,7 @@ static void display_task(void *arg)
    动作定义：
      单击  按下-松开，BTN_DOUBLE_MS 内没有第二击 → 只唤醒（重置空闲计时），不刷图
      双击  两次按下间隔 ≤ BTN_DOUBLE_MS        → 投 UI_EV_CAROUSEL_NEXT（切图）
-     长按  持续 HOLD_RESET_S 秒                 → 恢复出厂并重启
+     长按  持续 HOLD_RESET_S 秒                 → 记录旧动作已停用，不重置设置或重启
 
    唤醒语义：被按键唤醒时，那一击已经被「唤醒」这件事消耗掉。
      · 任务启动瞬间键已松开 —— 第一击完整发生在启动期，
@@ -1437,13 +1392,12 @@ static void button_task(void *arg)
             TickType_t held = now - t_down;
             if (!long_warned && held >= pdMS_TO_TICKS((HOLD_RESET_S - 3) * 1000)) {
                 long_warned = true;
-                ESP_LOGW(TAG, "keep holding %d s more to factory reset", 3);
+                ESP_LOGW(TAG, "long press factory-reset/restart action retired");
             }
             if (held >= pdMS_TO_TICKS(HOLD_RESET_S * 1000)) {
-                ESP_LOGW(TAG, "long press %d s: factory reset + reboot", HOLD_RESET_S);
-                settings_factory_reset();
-                vTaskDelay(pdMS_TO_TICKS(300));
-                power_restart();
+                /* 旧恢复出厂依赖深睡模拟重启；整条动作停用，避免先改设置再无法重启。 */
+                ESP_LOGE(TAG, "long press %d s: factory-reset/restart retired", HOLD_RESET_S);
+                st = ST_IDLE;   /* 持续按住只报告一次，松开后才重新识别下一击。 */
             }
         } else if (st == ST_WAIT_SECOND) {
             if ((now - t_release) >= pdMS_TO_TICKS(BTN_DOUBLE_MS)) {
@@ -1513,12 +1467,7 @@ void app_main(void)
         s_wake_src  = WAKE_SRC_POWER_ON;
         ESP_LOGI(TAG, "soft restart -> power-on wake");
     }
-    /* ★ 仅在「会休眠」时才启用自动唤醒档：power_restart() 用定时深睡唤醒模拟重启，
-       醒来 s_wake_src 恒为 TIMER。若 sleep_s==0（用户设定「不休眠」），auto_wake 会让
-       power_should_sleep() 套用 180s 窗口，软重启 3 分钟后把本应常在线的设备强制深睡。 */
-    power_set_auto_wake(s_wake_src == WAKE_SRC_TIMER && settings_get()->sleep_s != 0);
-    /* R1.4.3-17：按键唤醒只是看一眼 → 保留原定刷新的剩余档期，不把节奏推后。 */
-    if (s_wake_src == WAKE_SRC_BUTTON) power_keep_auto_schedule();
+    /* 主控深睡已退出，不再建立回睡窗口或跨深睡刷新档期。 */
     switch (s_wake_src) {
     case WAKE_SRC_BUTTON:
         ESP_LOGI(TAG, "wake src: button (GPIO%u)", settings_pins()->v[PIN_IDX_WAKE]);
@@ -1582,7 +1531,6 @@ void app_main(void)
     }
 
     xTaskCreate(frame_task, "frame", 4096, NULL, 5, NULL);
-    xTaskCreate(idle_monitor_task, "idle_mon", 3072, NULL, 4, NULL);
 #if MOINK_DIAG
     xTaskCreate(diag_hb_task, "diag_hb", 3072, NULL, 1, NULL);   /* 临时诊断 */
 #endif

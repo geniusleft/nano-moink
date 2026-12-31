@@ -1,8 +1,6 @@
 #include "power.h"
 #include "board_variant.h"
 #include "status_led.h"
-#include "epd_drv.h"
-#include "netif_ap.h"     /* netif_shutdown_before_sleep() */
 #include "settings.h"
 
 #include "driver/gpio.h"
@@ -13,7 +11,6 @@
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -30,9 +27,7 @@ static const char *TAG = "power";
 RTC_DATA_ATTR static uint64_t s_next_refresh_us;
 static uint64_t s_keep_remaining_us;   /* 本次启动要补给下一次睡眠的剩余档期 */
 
-/* Issue #15：软重启标记（RTC 内存跨深睡保留）。power_restart() 写入 32 位魔数，
-   app_main 在判完唤醒源后立刻取走并清零 —— 软重启的醒来绝不能被当成定时唤醒
-   （否则 auto_wake 套 180 s 窗口、自动切图、刷完立即回睡全都会误触发）。 */
+/* 保留历史 RTC 软重启标记的消费兼容；主动重启已停用，不再写入新标记。 */
 #define SOFT_RESTART_MAGIC 0x4D4F494EU   /* 'MOIN' */
 RTC_DATA_ATTR static uint32_t s_soft_restart_magic;
 
@@ -187,9 +182,10 @@ void power_auto_work_done(void){
     uint32_t limit = s->sleep_s;
     if (limit == 0 || limit > AUTO_WAKE_WINDOW_S) limit = AUTO_WAKE_WINDOW_S;
     if (limit == 0) return;              /* 不超时模式永不自动睡 */
-    /* 空闲计时直接拨满：下一次 idle_monitor 轮询（1 s 内）就回睡 */
+    /* 历史计时状态兼容；活动调用与空闲监控已退出，无主控回睡消费者。 */
     s_last_activity = xTaskGetTickCount() - pdMS_TO_TICKS(limit * 1000);
-    ESP_LOGI(TAG, "auto work done, sleep in ~1s (window %lus)", (unsigned long)limit);
+    ESP_LOGI(TAG, "legacy auto work timing updated (window %lus); MCU sleep retired",
+             (unsigned long)limit);
 }
 
 uint32_t power_wakeup_causes(void)
@@ -202,77 +198,14 @@ void power_busy_end(void)   { if (s_busy > 0) s_busy--; }
 
 bool power_should_sleep(void)
 {
-    if (s_busy) return false;            /* 刷屏/清残影进行中，不许睡 */
-    const moink_settings_t *s = settings_get();
-    uint32_t limit = s->sleep_s;
-
-    if (s_auto_wake) {
-        /* 定时醒来：用短窗口等人，除非用户设了更短的空闲超时。 */
-        if (limit == 0 || limit > AUTO_WAKE_WINDOW_S) limit = AUTO_WAKE_WINDOW_S;
-    }
-    if (limit == 0) return false;
-
-    TickType_t idle = xTaskGetTickCount() - s_last_activity;
-    return idle >= pdMS_TO_TICKS(limit * 1000);
+    /* 旧调用方兼容查询：主控深睡已退出，任何设置都不能重新启用。 */
+    return false;
 }
 
 void power_enter_deep_sleep(void)
 {
-    netif_shutdown_before_sleep();   /* 先撤 NAPT，再停 WiFi */
-    esp_wifi_stop();
-    epd_panel_deep_sleep();
-
-    /* 唤醒键：内部上拉、按钮接 GND，低电平唤醒（RTC 域 GPIO0..5）。 */
-    gpio_pullup_en((gpio_num_t)s_wake_pin);
-    gpio_pulldown_dis((gpio_num_t)s_wake_pin);
-    gpio_set_direction((gpio_num_t)s_wake_pin, GPIO_MODE_INPUT);
-    ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(
-        1ULL << s_wake_pin, ESP_GPIO_WAKEUP_GPIO_LOW));
-
-#if MOINK_HAS_SELF_LOCK
-    /* 自锁脚：按当前电源状态锁存电平（R1.3.6）。
-       USB 供电（未自锁）时必须锁「低」—— 若照旧无条件锁高，深睡期间插着线就会
-       一直 5 V 倒灌电池，而芯片睡着时没有能力发现（C3 的 ULP 访问不到 SAR ADC）。 */
-    gpio_hold_dis((gpio_num_t)MOINK_PIN_SELF_LOCK);
-    gpio_set_direction((gpio_num_t)MOINK_PIN_SELF_LOCK, GPIO_MODE_OUTPUT);
-    gpio_set_level((gpio_num_t)MOINK_PIN_SELF_LOCK, s_lock_want ? 1 : 0);
-    gpio_hold_en((gpio_num_t)MOINK_PIN_SELF_LOCK);
-    gpio_deep_sleep_hold_en();
-#else
-    /* 无自锁硬件：深睡前熄灭系统 LED（有 LED 的只有新整合板） */
-    status_led_off();
-#endif
-
-    /* 超时动作 = 关机时不设定时唤醒：无自锁电路会退回深睡（见
-       power_self_lock_off），若仍按 wake_s 挂定时器，「关机」会变成
-       「定时开机」。只有「休眠」动作才需要定时唤醒。 */
-    uint32_t wake_s = (settings_get()->timeout_action == SETT_ACTION_SLEEP)
-                      ? settings_get()->wake_s : 0;
-    uint32_t armed_s = wake_s;
-    if (wake_s > 0) {
-        uint64_t arm_us = (uint64_t)wake_s * 1000000ULL;
-        /* R1.4.3-17：按键唤醒打岔过 → 按「原档期剩余」睡，节奏不重置。 */
-        if (s_keep_remaining_us) {
-            arm_us = s_keep_remaining_us;
-            s_keep_remaining_us = 0;
-        }
-        armed_s = (uint32_t)(arm_us / 1000000ULL);
-        s_next_refresh_us = esp_rtc_get_time_us() + arm_us;
-        esp_sleep_enable_timer_wakeup(arm_us);
-    } else {
-        s_next_refresh_us = 0;           /* 没有定时链：档期一并作废 */
-    }
-
-#if MOINK_HAS_SELF_LOCK
-    ESP_LOGI(TAG, "deep sleep (hw=%s, btn GPIO%u low, timer %lus, self-lock GPIO%d held=%d)",
-             MOINK_HW_ID, s_wake_pin, (unsigned long)armed_s,
-             MOINK_PIN_SELF_LOCK, s_lock_want ? 1 : 0);
-#else
-    ESP_LOGI(TAG, "deep sleep (hw=%s, btn GPIO%u low, timer %lus)",
-             MOINK_HW_ID, s_wake_pin, (unsigned long)armed_s);
-#endif
-    vTaskDelay(pdMS_TO_TICKS(200));
-    esp_deep_sleep_start();
+    /* 不停 WiFi、不改自锁电平；面板休眠仍由 frame/驱动独立负责。 */
+    ESP_LOGE(TAG, "MCU deep sleep retired; request rejected");
 }
 
 #if MOINK_HAS_SELF_LOCK
@@ -289,61 +222,23 @@ void power_self_lock_off(void)
     s_lock_want = 0;
     s_usb_pwr   = true;
 
-    /* 无自锁电路（USB 供电 / 未装 MOS）时拉低无效：1 s 后退回深睡，
-       避免设备一直空转耗电（此时 hold 会锁住低电平，MOS 若存在仍保持关断）。 */
+    /* 保留释放电池通路，但外部供电维持运行时绝不再兜底进入主控深睡。 */
     vTaskDelay(pdMS_TO_TICKS(1000));
-    ESP_LOGW(TAG, "self-lock low did not cut power (no self-lock circuit?), "
-                  "fallback to deep sleep");
-    power_enter_deep_sleep();
+    ESP_LOGE(TAG, "self-lock released but MCU still powered; deep-sleep fallback retired");
 }
 
-#else  /* 无自锁硬件：没有「关机」动作，兜底按深睡处理 */
+#else  /* 无自锁硬件：没有「关机」动作，也不再兜底深睡 */
 void power_self_lock_off(void)
 {
-    ESP_LOGW(TAG, "self-lock off requested on no-lock hw=%s -> deep sleep", MOINK_HW_ID);
-    power_enter_deep_sleep();
+    ESP_LOGE(TAG, "self-lock off unsupported on hw=%s; deep-sleep fallback retired", MOINK_HW_ID);
 }
 #endif
 
-/* ★ 2026-11-17：软重启绝不能再用 esp_restart()。
-   系统复位会把数字域整体复位，自锁脚 GPIO2 的输出寄存器清零 → MOS 断开 →
-   电池供电的设备当场失电，"重启"变成"关机"，自锁自然也就没了（表现为
-   「网页点应用并重启后设备关机」）。
-   深睡时 pad 电平由 LP 域保持，因此用「锁存自锁电平 + 深睡 + 定时唤醒」模拟
-   一次复位：唤醒后 reset reason = DEEPSLEEP、RTC 内存里的 s_lock_want 完好，
-   power_lock_boot() 走深睡分支，自锁不丢，其余初始化与冷启动完全一致。 */
-#if MOINK_HAS_SELF_LOCK
 void power_restart(void)
 {
-    ESP_LOGW(TAG, "soft restart via deep sleep (self_lock=%d)", s_lock_want);
-
-    /* 其他唤醒源先清掉：按键 GPIO 唤醒若还挂着，理论上不会触发（键没按），
-       但复位语义上应当干净。 */
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-
-    /* 顺序同 power_enter_deep_sleep：先写电平，再 hold。 */
-    gpio_hold_dis((gpio_num_t)MOINK_PIN_SELF_LOCK);
-    gpio_set_direction((gpio_num_t)MOINK_PIN_SELF_LOCK, GPIO_MODE_OUTPUT);
-    gpio_set_level((gpio_num_t)MOINK_PIN_SELF_LOCK, s_lock_want ? 1 : 0);
-    gpio_hold_en((gpio_num_t)MOINK_PIN_SELF_LOCK);
-    gpio_deep_sleep_hold_en();
-
-    s_soft_restart_magic = SOFT_RESTART_MAGIC;      /* 醒来后按上电复位处理 */
-    esp_sleep_enable_timer_wakeup(100ULL * 1000);   /* 100 ms 后醒来 = 重启 */
-    vTaskDelay(pdMS_TO_TICKS(60));                  /* 等日志与 HTTP 应答发完 */
-    esp_deep_sleep_start();
+    /* 旧主动重启统一停用；不能用 esp_restart 替代，否则有自锁板型可能失电。 */
+    ESP_LOGE(TAG, "legacy restart retired; request rejected (hw=%s)", MOINK_HW_ID);
 }
-
-#else  /* 无自锁硬件：esp_restart 不会切断供电，直接软复位最快 */
-void power_restart(void)
-{
-    ESP_LOGW(TAG, "restart via esp_restart (hw=%s, no self-lock)", MOINK_HW_ID);
-    s_soft_restart_magic = SOFT_RESTART_MAGIC;
-    status_led_off();
-    vTaskDelay(pdMS_TO_TICKS(60));
-    esp_restart();
-}
-#endif
 
 int power_battery_mv(void)
 {
