@@ -196,18 +196,6 @@ uint32_t power_wakeup_causes(void)
 void power_busy_begin(void) { s_busy++; }
 void power_busy_end(void)   { if (s_busy > 0) s_busy--; }
 
-bool power_should_sleep(void)
-{
-    /* 旧调用方兼容查询：主控深睡已退出，任何设置都不能重新启用。 */
-    return false;
-}
-
-void power_enter_deep_sleep(void)
-{
-    /* 不停 WiFi、不改自锁电平；面板休眠仍由 frame/驱动独立负责。 */
-    ESP_LOGE(TAG, "MCU deep sleep retired; request rejected");
-}
-
 #if MOINK_HAS_SELF_LOCK
 void power_self_lock_off(void)
 {
@@ -233,12 +221,6 @@ void power_self_lock_off(void)
     ESP_LOGE(TAG, "self-lock off unsupported on hw=%s; deep-sleep fallback retired", MOINK_HW_ID);
 }
 #endif
-
-void power_restart(void)
-{
-    /* 旧主动重启统一停用；不能用 esp_restart 替代，否则有自锁板型可能失电。 */
-    ESP_LOGE(TAG, "legacy restart retired; request rejected (hw=%s)", MOINK_HW_ID);
-}
 
 int power_battery_mv(void)
 {

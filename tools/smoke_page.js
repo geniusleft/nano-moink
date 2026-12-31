@@ -13,7 +13,6 @@ const vm = require("vm");
 
 const page = fs.readFileSync(path.join(__dirname, "..", "page", "index.dev.html"), "utf8");
 const prod = fs.readFileSync(path.join(__dirname, "..", "page", "index.html"), "utf8");
-const captive = fs.readFileSync(path.join(__dirname, "..", "src", "captive.c"), "utf8");
 const netifAp = fs.readFileSync(path.join(__dirname, "..", "src", "netif_ap.c"), "utf8");
 // R1.2.2：引脚运行时代化 / GPIO 预设 / 自锁脚 需在固件侧交叉校验
 const settingsH = fs.readFileSync(path.join(__dirname, "..", "src", "settings.h"), "utf8");
@@ -27,7 +26,7 @@ const sdkDefaults = fs.readFileSync(path.join(__dirname, "..", "sdkconfig.defaul
 const mainC = fs.readFileSync(path.join(__dirname, "..", "src", "main.c"), "utf8");
 const powerC = fs.readFileSync(path.join(__dirname, "..", "src", "power.c"), "utf8");
 const powerH = fs.readFileSync(path.join(__dirname, "..", "src", "power.h"), "utf8");
-const otaC = fs.readFileSync(path.join(__dirname, "..", "src", "ota_web.c"), "utf8");
+const componentCmake = fs.readFileSync(path.join(__dirname, "..", "src", "CMakeLists.txt"), "utf8");
 const statusLedC = fs.readFileSync(path.join(__dirname, "..", "src", "status_led.c"), "utf8");
 // 版本号动态取自 version.h，避免每次升版都要改断言
 const versionH = fs.readFileSync(path.join(__dirname, "..", "src", "version.h"), "utf8");
@@ -498,11 +497,12 @@ ok("Issue #15 软重启按上电处理：RTC 标记防止误判定时唤醒（�
    && mainC.indexOf("if (power_take_soft_restart())") >= 0
    && mainC.indexOf("s_wake_src  = WAKE_SRC_POWER_ON;") >= 0
    && mainC.indexOf("power_set_auto_wake(s_wake_src == WAKE_SRC_TIMER && settings_get()->sleep_s != 0)") >= 0);
-ok("R1.5.0 固件：OTA 按硬件变体标记校验",
-   otaC.indexOf("MOINK_HW_MARKER") >= 0
-   && otaC.indexOf("image_has_variant_marker") >= 0
-   && otaC.indexOf('"wrong hardware variant"') >= 0
-   && mainC.indexOf('ESP_LOGE(TAG, "[hw] %s", MOINK_HW_MARKER)') >= 0);
+// P0 已退出应用 OTA；旧页面资产检查不再要求固件提供上传或确认实现。
+ok("P0 应用 OTA 实现与启动/构建引用已退出",
+   !fs.existsSync(path.join(__dirname, "..", "src", "ota_web.c"))
+   && !fs.existsSync(path.join(__dirname, "..", "src", "ota_web.h"))
+   && !/\bota_web_(?:register|confirm)\s*\(/.test(mainC)
+   && !/ota_web\.c|\bapp_update\b/.test(componentCmake));
 // R1.2.2：升级不再全量重置设置，只清理本版已废弃的键（a1_mode / a11_var）。
 const rfu = settingsC.slice(settingsC.indexOf("void settings_reset_for_upgrade"));
 ok("R1.2.2 固件侧：升级只清废弃键、不重置用户设置",
@@ -571,18 +571,12 @@ ok("R1.2.1 上传前显示 loading",
    && js.indexOf('afterLoadingPaint(function(){ buildAndUpload("show"); })') >= 0);
 ok("R1.4.0 取景框松手后才重算预览",
    /function cropUp\(\)\{[^}]*cropInvalid\(\);\s*schedulePreview\(false\);/.test(js));
-ok("R1.2.1 Apple captive 使用轻量 Safari 引导页并返回 Success",
-   captive.indexOf("请使用 Safari 打开配置页") >= 0
-   && captive.indexOf("<p>墨印 · MoInk</p>") >= 0
-   && captive.indexOf("连接窗口性能较低") < 0
-   && captive.indexOf("复制地址并关闭此页") >= 0
-   && captive.indexOf("192.168.4.1") >= 0
-   && captive.indexOf("moink_done=1") >= 0
-   && captive.indexOf("请点击右上角的“完成”关闭此页面") >= 0
-   && captive.indexOf("<TITLE>Success</TITLE>") >= 0
-   && captive.indexOf("#define APPLE_SUCCESS_WINDOW_MS 60000") >= 0
-   && netifAp.indexOf("captive_apple_station_disconnected();") >= 0
-   && captive.indexOf("captive_deauth_task") < 0);
+ok("P0 门户实现、事件调用与旧 Web 监听已退出",
+   !fs.existsSync(path.join(__dirname, "..", "src", "captive.c"))
+   && !fs.existsSync(path.join(__dirname, "..", "src", "captive.h"))
+   && !/\bcaptive_[a-z_]+\s*\(/.test(mainC + netifAp)
+   && !/captive\.c/.test(componentCmake)
+   && !/\b(?:start_server|httpd_start|httpd_register_uri_handler)\s*\(/.test(mainC));
 ok("R1.2.1 小米文件选择兜底缩短为 0.8 秒",
    js.indexOf('if (!pickerLeftPage) $("browserFallback").classList.add("show");') >= 0
    && js.indexOf("}, 800);") >= 0 && js.indexOf("}, 1200);") < 0);

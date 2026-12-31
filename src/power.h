@@ -35,16 +35,10 @@ uint32_t power_wakeup_causes(void);
 /* 消费并清除历史软重启 RTC 标记；旧主动重启已停用，不再生成新标记。 */
 bool power_take_soft_restart(void);
 
-/* 兼容查询：主控深睡已退出，恒为 false。 */
-bool power_should_sleep(void);
-
 /* 长阻塞操作（整屏刷新 / 清残影）期间把自己钉住：计数 >0 时空闲超时一律不触发。
    必须成对调用，且每条返回路径都要 end()。 */
 void power_busy_begin(void);
 void power_busy_end(void);
-
-/* 兼容入口：显式记录主控深睡已退出并返回，不改 WiFi/自锁电平。 */
-void power_enter_deep_sleep(void);
 
 /* 释放自锁电池通路；外部供电或无自锁板型绝不再兜底进入主控深睡。 */
 void power_self_lock_off(void);
@@ -77,9 +71,6 @@ bool power_lock_boot(void);
 
 /* 释放自锁（切断电池通路，改由 USB 供电）。可重入。 */
 void power_lock_release(void);
-
-/* 旧主动重启已停用：显式记录拒绝，不用深睡或 esp_restart 替代，不修改自锁。 */
-void power_restart(void);
 
 /* 当前是否处于自锁（电池供电）状态。 */
 bool power_self_locked(void);

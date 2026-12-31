@@ -905,13 +905,6 @@ static esp_err_t screen_handler(httpd_req_t *req)
     return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t factory_handler(httpd_req_t *req)
-{
-    /* 旧恢复出厂依赖主动重启；不可先修改设置再把未执行的重启报成成功。 */
-    ESP_LOGE(TAG, "legacy factory-reset/restart retired");
-    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "factory reset/restart retired");
-}
-
 /* R1.3.0：清空轮播（只清元数据，不擦 flash，槽位留待下次写入覆盖）。 */
 static esp_err_t clear_carousel_handler(httpd_req_t *req)
 {
@@ -1184,24 +1177,6 @@ static esp_err_t carousel_show_handler(httpd_req_t *req)
 
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, "OK");
-}
-
-/* 旧 Web handler 暂留源码，但不再执行复用深睡的主动重启。 */
-static esp_err_t reboot_handler(httpd_req_t *req)
-{
-    ESP_LOGE(TAG, "legacy restart retired");
-    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "restart retired");
-}
-
-/* ---------------- CORS 预检（离线客户端走 file://） ---------------- */
-
-static esp_err_t options_handler(httpd_req_t *req)
-{
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
 }
 
 /* ---------------- 任务 ---------------- */
