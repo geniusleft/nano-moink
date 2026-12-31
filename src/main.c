@@ -7,8 +7,7 @@
  * 模块分工：
  *   epd_drv   屏驱动（A0/A1；引脚 R1.2.2 起运行时可配）
  *   settings  持久化：面板 / 翻转 / GPIO 引脚 / 休眠 / 唤醒 / 热点凭据 / 上游 WiFi 列表
- *   netif_ap  SoftAP（默认开放，SSID 默认 MoInk-XXXX）+ 可选 STA（R1.3.5）
- *   captive   DNS 劫持 + OS 探测劫持（连上即弹控制页）
+ *   netif_ap  共享 STA 初始化与连接任务（AP / 门户 / NAPT 已退出）
  *   frame     帧接收（16B 头 + CRC16 校验）+ 显示触发
  *   power     电池 ADC / 深睡 / 唤醒源 / 空闲休眠
  *   ota_web   OTA 双槽升级入口（R1.4.0 起只管固件，页面随固件走）
@@ -55,7 +54,6 @@
 #include "netdata.h"
 #include "screen.h"
 #include "netif_ap.h"
-#include "captive.h"
 #include "frame.h"
 #include "power.h"
 #include "status_led.h"
@@ -1320,8 +1318,6 @@ static httpd_handle_t start_server(void)
         { .uri = "/api/clear",      .method = HTTP_POST,   .handler = clear_handler,        .user_ctx = NULL },
         { .uri = "/api/reboot",     .method = HTTP_POST,   .handler = reboot_handler,       .user_ctx = NULL },
         { .uri = "/api/factory",    .method = HTTP_POST,   .handler = factory_handler,      .user_ctx = NULL },
-        { .uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = captive_apple_landing, .user_ctx = NULL },
-        { .uri = "/library/test/success.html", .method = HTTP_GET, .handler = captive_apple_landing, .user_ctx = NULL },
         { .uri = "*",               .method = HTTP_OPTIONS,.handler = options_handler,      .user_ctx = NULL },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
@@ -1332,12 +1328,7 @@ static httpd_handle_t start_server(void)
 
     ota_web_register(server);
 
-    /* 必须在所有业务路由之后注册：OS 探测路径此前直接 404，根本进不了首页。
-       兜底 GET 同时覆盖带查询参数的探测与厂商自定义路径。 */
-    const httpd_uri_t captive = {
-        .uri = "/*", .method = HTTP_GET, .handler = captive_redirect, .user_ctx = NULL,
-    };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &captive));
+    /* 门户探测和兜底重定向已退出；旧业务路由与 OTA 留待后续分轮处理。 */
     return server;
 }
 
@@ -1690,10 +1681,9 @@ void app_main(void)
              (unsigned)esp_get_minimum_free_heap_size());
 
     frame_init();
-    netif_ap_init();
-    /* R1.3.5：STA 连接任务独立跑，连不上只影响「能否上网」，不影响热点与本地功能。 */
+    netif_sta_init();
+    /* 只保留已有 STA 连接任务；不启动热点、门户 DNS 或 NAPT。 */
     netif_sta_start();
-    captive_dns_start();
 
     ESP_LOGE(TAG, "[heap] post-net free=%u largest=%u min=%u",
              (unsigned)esp_get_free_heap_size(),
@@ -1745,6 +1735,6 @@ void app_main(void)
 
     ota_web_confirm();
 
-    ESP_LOGI(TAG, "ready: %s @ http://192.168.4.1 (heap %lu)",
-             netif_ap_ssid(), (unsigned long)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "ready: STA initialized, AP retired (heap %lu)",
+             (unsigned long)esp_get_free_heap_size());
 }

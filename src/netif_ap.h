@@ -6,36 +6,30 @@
 #include "settings.h"   /* SETT_SSID_MAX（扫描结果的 SSID 缓冲） */
 
 /*
- * 网络层：SoftAP（手机连设备传图）+ 可选 STA（设备连上游 WiFi）。
+ * 网络层：保留已有 STA（设备连上游 WiFi），AP / 门户 / NAPT 已退出。
+ * 文件名暂留以避免扩散共享依赖改动，后续联网任务再决定归属。
  *
- * AP 侧行为与 R1.3.4 完全一致：热点默认开放、SSID 默认 MoInk-XXXX、
- * 用户可改 SSID/密码，改后调 netif_ap_apply() 即时生效。
- *
- * STA 侧（R1.3.5 新增）：
+ * STA 侧：
  *   - 设备记住最多 SETT_WIFI_MAX 个上游 WiFi，唤醒/开机后按
  *     「上次成功的优先，其余按保存顺序」依次尝试，任一成功即停；
- *   - 全部失败则静默退避重试，不影响热点与本地功能；
- *   - 连上后若 napt_on 打开，则让热点内的设备经 STA 上网（NAPT）。
- *
- * ★ 关键约束：STA 连接与 AP 使用同一射频，AP 信道会自动跟随 STA。
- *   因此原来固定的 AP_CHANNEL (=6，为避开晶振谐波) 只在未连 STA 时生效。
+ *   - 全部失败则记录原因并退避重试，不启动热点或转发。
  */
 
-/* 初始化 netif + 事件循环 + WiFi（APSTA 模式），并按当前设置启动热点。
+/* 初始化共享 netif + 事件循环 + WiFi（STA 模式），不创建 AP 网卡。
  * STA 不会自动开始，需再调 netif_sta_start()。 */
-void netif_ap_init(void);
+void netif_sta_init(void);
 
-/* 重新应用热点设置（SSID / 密码变更后调用），幂等。 */
+/* 旧 Web 兼容入口：仅记录热点已退出，不应用热点设置。 */
 void netif_ap_apply(void);
 
 /* 按当前设置的功率档位调整发射功率（高 18dBm / 中 10dBm / 低 8.5dBm）。
  * 启动时与页面改档后调用，幂等。 */
 void netif_ap_apply_tx_power(void);
 
-/* 当前已连接 STA 数（供 /api/info 展示）。 */
+/* 旧 Web 兼容查询：热点客户端数恒为 0。 */
 int netif_ap_client_count(void);
 
-/* 生效中的热点 SSID（默认或用户设置）。 */
+/* 旧 Web 兼容查询：热点 SSID 恒为空串。 */
 const char *netif_ap_ssid(void);
 
 /* ---------------- STA（R1.3.5） ---------------- */
@@ -63,17 +57,16 @@ int netif_sta_rssi(void);
 /* 当前正尝试的第几个网络（-1 = 未在尝试），供页面显示进度。 */
 int netif_sta_trying(void);
 
-/* NAPT 是否已启用（热点转发实际生效中）。 */
+/* 旧 Web 兼容查询：NAPT 已退出，恒为 false。 */
 bool netif_napt_active(void);
 
-/* 设置里的 napt_on 改变后调用：立即按新开关重估转发，不打断 STA 连接。 */
+/* 旧 Web 兼容入口：仅记录 NAPT 已退出，不启用转发。 */
 void netif_napt_refresh(void);
 
-/* 上游 DNS（网络字节序 IPv4）。未联网返回 false。
- * captive 任务转发 DNS 查询时用；拿不到就不回包，让客户端自己重试。 */
+/* 上游 DNS（网络字节序 IPv4）。未联网返回 false；保留 STA 查询底座。 */
 bool netif_upstream_dns(uint32_t *ip_be);
 
-/* 深睡前调用：撤掉 NAPT，避免 lwIP 带着转发状态被 esp_wifi_stop() 硬停。 */
+/* 电源兼容入口：NAPT 已退出，无转发状态需要撤销；深睡路径留待后续轮次。 */
 void netif_shutdown_before_sleep(void);
 
 /* ---------------- 扫描附近 AP（R1.3.5 配网用） ---------------- */
@@ -89,8 +82,8 @@ typedef struct {
  * 返回条数；0 = 没扫到；<0 = 失败（-1 参数错，-2 扫描启动失败，-3 内存不足）。
  *
  * ★ 阻塞约 1~2 s：httpd 工作线程会等在这里，页面需显示加载态。
- * ★ 扫描期间射频要逐信道跳，热点内客户端可能卡顿 1~2 s（已连的 STA 也可能瞬断，
- *   由 sta_task 自动重连）。因此只在用户手动点「扫描」时调用，不做定时扫描。 */
+ * ★ 扫描期间射频要逐信道跳，已连的 STA 可能瞬断，由 sta_task 自动重连。
+ *   因此只在用户手动点「扫描」时调用，不做定时扫描。 */
 int netif_sta_scan(netif_scan_t *out, int max);
 
 #endif /* MOINK_NETIF_AP_H */
