@@ -1144,24 +1144,18 @@ ok("R1.4.0 build: comment-free prod page + commented dev page, single version",
    && page.indexOf('moink-page-version" content="' + VER + '"') >= 0
    && /#define MOINK_VERSION\s+"R1\.\d+\.\d+(-\d+)?"/.test(versionH));
 
-// 2026-11-16 根因：TIME_WAIT 120 s + 13 条并发连接把 ~39 KB 堆榨干 → 网页打不开。
-// 那几项（MSL 2 s / keep-alive / gzip）是当时的修复，压回去会立刻复发。
-// 2026-11-16 根因：TIME_WAIT 120 s + 13 条并发连接把堆榨干 → 网页打不开。
-// 那几项（MSL 2 s / keep-alive / gzip）是当时的修复，压回去会立刻复发。
-// ★ 2026-12-06 回退：R1.4.1 把窗口抬到 5760、WiFi 缓冲抬到 12/32/32 时，前提是
-//   「帧数据流式、联网后堆 ~180 KB」；R1.4.3 的设备端渲染（字库 + 模板）又把堆吃掉
-//   一大截，那些放宽的缓冲开始跟 TCP 窗口抢堆 → 真机上「连着连着就断」。
-//   退回 R1.4.0 档（4320 / 8/16/16）后堆余量恢复，多站并存仍靠 httpd 10 条连接。
-ok("R1.4.0 内存：TIME_WAIT 缩短 / 页面 gzip；窗口退回 4320（堆预算）",
+// P0 只退役旧 Web 嵌入链；共享网络内存预算继续单独检查。
+ok("共享网络内存预算：TIME_WAIT 与 4320 窗口保留",
    /^CONFIG_LWIP_TCP_MSL=2000$/m.test(sdkDefaults)
    && /^CONFIG_LWIP_TCP_SND_BUF_DEFAULT=4320$/m.test(sdkDefaults)
    && /^CONFIG_LWIP_TCP_WND_DEFAULT=4320$/m.test(sdkDefaults)
    && /^CONFIG_LWIP_MAX_SOCKETS=16$/m.test(sdkDefaults)
-   && /^CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8$/m.test(sdkDefaults)
-   && mainC.indexOf("cfg.max_open_sockets = 10;") >= 0
-   && mainC.indexOf("cfg.lru_purge_enable = true;") >= 0
-   && mainC.indexOf("Content-Encoding\", \"gzip") >= 0
-   && mainC.indexOf("index_html_gz") >= 0);
+   && /^CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8$/m.test(sdkDefaults));
+ok("P0 旧页面嵌入生成链及构建引用已退役",
+   !fs.existsSync(path.join(__dirname, "..", "src", "index_html.h"))
+   && !fs.existsSync(path.join(__dirname, "make_index_header.py"))
+   && !/\bindex_html(?:_gz|_raw_len)?\b|index_html\.h/.test(mainC + componentCmake)
+   && mainC.indexOf('Content-Encoding", "gzip') < 0);
 
 // FB-030：一台设备连着时第二台连不上 —— 多站共存 / 连接位放宽（R1.4.2）
 ok("FB-030 多站共存：WiFi 8/16/16 + BA 6、AP 6 站、httpd 10 条",

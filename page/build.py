@@ -5,11 +5,10 @@
     page/index.dev.html   测试/源码页：原样保留全部注释与缩进，门禁、截图、
                           本地调试一律用它。check_algo.py 逐字比对的算法段
                           也只有在这一份里才是完整的。
-    page/index.html       成品页：零注释 + 紧凑，供 tools/make_index_header.py
-                          内嵌进 src/index_html.h（合并进固件）—— R1.4.0 起这是控制页的唯一来源。
+    page/index.html       旧页面资产：零注释 + 紧凑，供本地检查；不再内嵌进固件。
 
-固件只认单个 HTML（内嵌 gzip），所以开发期分模块、
-发布前合并。**源码 page/src/ 永远保留注释**，压缩只发生在成品产物上。
+P0 已退役旧 Web 的嵌入生成链；保留模块合并以维护本地算法、帧格式和页面检查。
+**源码 page/src/ 永远保留注释**，压缩只发生在成品产物上。
 
 用法：
     python page/build.py             # 两份都写
