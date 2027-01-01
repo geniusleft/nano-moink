@@ -33,15 +33,33 @@ CARD_TEST = r"""
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "boot_card.h"
 #include "display_driver.h"
 #include "frame.h"
 #include "font_bitmap.h"
+#include "manual_canvas.h"
 
 static unsigned char blob[106000], previous[106000];
 static int used, begins, commits, aborts, reads, appends;
 static int read_fail, begin_fail, append_fail, commit_fail;
 static unsigned char mac[6] = {0x10, 0x20, 0x30, 0xA1, 0xB2, 0xC3};
+static time_t clock_value = 45296;
+static int clock_reads;
+time_t time(time_t *out) {
+    clock_reads++;
+    if (out) *out = clock_value;
+    return clock_value;
+}
+static manual_canvas_t expected_canvas;
+static void expected_strip(int32_t y0, int32_t rows) {
+    manual_canvas_clip_rows(&expected_canvas, y0, rows);
+    manual_canvas_clear(&expected_canvas, MANUAL_COLOR_WHITE);
+    manual_canvas_text(&expected_canvas, 48, 196, "started", MANUAL_COLOR_BLACK, 1);
+    manual_canvas_text(&expected_canvas, 48, 292, "ID: B2C3", MANUAL_COLOR_BLACK, 1);
+    manual_canvas_text(&expected_canvas, 48, 388, "Device time:", MANUAL_COLOR_BLACK, 1);
+    manual_canvas_text(&expected_canvas, 48, 444, "1970-01-01 12:34:56", MANUAL_COLOR_BLACK, 1);
+}
 
 int esp_efuse_mac_get_default(unsigned char *out) {
     reads++;
@@ -70,21 +88,40 @@ int frame_blob_commit_display(uint16_t w, uint16_t h) {
 static void reset(void) {
     begins = commits = aborts = reads = appends = 0;
     read_fail = begin_fail = append_fail = commit_fail = 0;
+    clock_reads = 0;
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
-    for (const char *p = "starting...ID: A1B2C3"; *p; p++)
+    for (const char *p = "startedID: B2C3Device time:0123456789-"; *p; p++)
         assert(manual_font_lookup((unsigned char)*p));
     reset();
     assert(boot_card_show() == 0);
     assert(reads == 1 && begins == 1 && commits == 1 && aborts == 0);
+    assert(clock_reads == 1);
     memcpy(previous, blob, sizeof(blob));
     FILE *f = fopen(argv[1], "wb");
     assert(f && fwrite(blob, 1, sizeof(blob), f) == sizeof(blob));
     assert(fclose(f) == 0);
     reset();
+    assert(manual_canvas_init(&expected_canvas, ROTATION_0));
+    assert(fb_render_frame(expected_strip) == 0);
+    assert(!memcmp(previous, blob, sizeof(blob)));
+    mac[3] = 0xFF;
+    reset();
+    assert(boot_card_show() == 0 && reads == 1 && commits == 1);
+    assert(!memcmp(previous, blob, sizeof(blob))); /* 被截断的第三字节不改变画面。 */
+    mac[3] = 0xA1;
+    reset();
     assert(boot_card_show() == 0);
     assert(reads == 1 && commits == 1 && !memcmp(previous, blob, sizeof(blob)));
+    clock_value++;
+    reset();
+    assert(boot_card_show() == 0 && clock_reads == 1 && commits == 1);
+    assert(memcmp(previous, blob, sizeof(blob)));
+    clock_value = -1;
+    reset();
+    assert(boot_card_show() != 0 && begins == 0 && commits == 0 && clock_reads == 1);
+    clock_value = 45296;
     mac[5] = 0xC4;
     reset();
     assert(boot_card_show() == 0 && commits == 1);
@@ -216,6 +253,10 @@ class BootCardTests(unittest.TestCase):
         subprocess.run([str(binary), *map(str, args)], check=True)
 
     def test_real_render_and_failures(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC0"
+        self.addCleanup(lambda: os.environ.pop("TZ", None) if old_tz is None
+                        else os.environ.__setitem__("TZ", old_tz))
         (self.work / "esp_err.h").write_text(ERR_HEADER)
         (self.work / "esp_log.h").write_text(LOG_HEADER)
         (self.work / "esp_mac.h").write_text(
@@ -225,7 +266,8 @@ class BootCardTests(unittest.TestCase):
         frame = self.work / "card.bin"
         self.compile_run(CARD_TEST, ("boot_card.c", "fb.c", "manual_canvas.c",
                                     "rotation.c", "font_bitmap.c"), (frame,),
-                         ("-DESP_PLATFORM", "-include", "stddef.h"))
+                         ("-DESP_PLATFORM", "-D_POSIX_C_SOURCE=200809L",
+                          "-include", "stddef.h"))
         data = frame.read_bytes()
         self.assertEqual(len(data), 106000)
         self.assertEqual(data[:3], b"\xA5\x5A\x01")
@@ -242,6 +284,8 @@ class BootCardTests(unittest.TestCase):
         self.assertEqual(set(p for row in pixels for p in row), {0, 1})
         self.assertTrue(any(p == 0 for row in pixels[196:244] for p in row[48:400]))
         self.assertTrue(any(p == 0 for row in pixels[292:340] for p in row[48:400]))
+        self.assertTrue(any(p == 0 for row in pixels[388:436] for p in row[48:600]))
+        self.assertTrue(any(p == 0 for row in pixels[444:492] for p in row[48:400]))
         self.assertTrue(all(p == 1 for row in pixels[:190] for p in row))
         output = os.environ.get("P01_TEST_OUTPUT_DIR")
         if output:
