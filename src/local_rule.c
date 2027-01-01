@@ -10,6 +10,8 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "store.h"
+#include "frame.h"
 
 #define MINUTE_US INT64_C(60000000)
 #define NOTIFY_US INT64_C(1000000)
@@ -27,6 +29,7 @@ static TaskHandle_t s_worker;
 static esp_timer_handle_t s_timer;
 static int s_cron_minute, s_cron_hour;
 static uint64_t s_last_minute;
+static int s_cursor;
 
 static bool cron_field(const char **input, int limit, int *value)
 {
@@ -75,8 +78,23 @@ static bool minute_due(uint64_t minute)
 
 static int execute_rule(void)
 {
-    /* 第1轮仅交调度门与串行骨架：明确未接入，不以空执行体假报轮播成功。 */
-    return ESP_ERR_NOT_SUPPORTED;
+    uint8_t valid = 0;
+    /* 每次有限重扫复用只读原CRC/洞映射及已有mutex，不调用自愈写入的store_init。
+       本入口及首图之后没有图库写消费者，扫描结束先释放store锁，再取frame锁。 */
+    const store_boot_result_t found = store_boot_discover(&valid);
+    if (found == STORE_BOOT_ERROR) return ESP_FAIL;
+    if (found == STORE_BOOT_EMPTY || !valid) return ESP_ERR_NOT_FOUND;
+
+    for (unsigned step = 1; step <= STORE_SLOT_MAX; step++) {
+        const int slot = (s_cursor + (int)step) % (int)STORE_SLOT_MAX;
+        if (!(valid & (1u << slot))) continue;
+        /* 单候选也显示原图以去掉首图白条；空库不补默认。
+           驱动及面板收尾都成功才推进RAM游标，任一失败本分钟不换候选/不补刷。 */
+        if (frame_display_rotate_slot(slot) != 0) return ESP_FAIL;
+        s_cursor = slot;
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_FOUND;
 }
 
 static void worker(void *arg)
@@ -90,7 +108,7 @@ static void worker(void *arg)
         if (!minute_due(minute)) continue;
         const int result = execute_rule();
         if (result != ESP_OK)
-            ESP_LOGE(TAG, "rule %s (%s/%s) failed: %s; round1 body not connected",
+            ESP_LOGE(TAG, "rule %s (%s/%s) failed: %s",
                      s_rule.title, s_rule.type, s_rule.task_name, esp_err_to_name(result));
     }
 }
@@ -101,10 +119,14 @@ static void timer_notify(void *arg)
     xTaskNotify((TaskHandle_t)arg, 1u, eSetBits);
 }
 
-int local_rule_start(void)
+int local_rule_start(int displayed_slot)
 {
     if (s_worker || s_timer) {
         ESP_LOGE(TAG, "local rule already initialized");
+        return -1;
+    }
+    if (displayed_slot < -1 || displayed_slot >= (int)STORE_SLOT_MAX) {
+        ESP_LOGE(TAG, "local rule initial slot out of range: %d", displayed_slot);
         return -1;
     }
     if (!cron_parse(s_rule.cron, &s_cron_minute, &s_cron_hour)) {
@@ -112,6 +134,7 @@ int local_rule_start(void)
         return -1;
     }
     s_last_minute = (uint64_t)(esp_timer_get_time() / MINUTE_US);
+    s_cursor = displayed_slot;
     if (xTaskCreate(worker, "local_rule", 3072, NULL, 5, &s_worker) != pdPASS) {
         ESP_LOGE(TAG, "local rule worker creation failed");
         return -1;

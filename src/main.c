@@ -1,7 +1,7 @@
 /*
  * 墨印 · MoInk — 固件主装配（R 系列，重构版）
  *
- * 职责一句话：通电只读首图，成功后启动一条local分钟规则骨架，保留图片及电源底座。
+ * 职责一句话：通电只读首图，成功后按一条local分钟规则轮播原图，保留电源底座。
  * 启动不联网、不启动旧显示消费者；AP、旧Web、应用OTA已退出。
  *
  * 模块分工：
@@ -1469,7 +1469,7 @@ void app_main(void)
         bool started = false;
         int r = boot_wallpaper_show(slot, &started);
         if (r == 0) {
-            if (local_rule_start() != 0) return;
+            if (local_rule_start(slot) != 0) return;
             return;
         }
         ESP_LOGE(TAG, "boot wallpaper %s failed: %d",
@@ -1477,6 +1477,6 @@ void app_main(void)
         if (started) return;
     }
     if (boot_card_show() != 0) return;
-    /* P02首图及面板收尾成功才开放调度；本轮执行体不读图，不再合成启动白条。 */
-    if (local_rule_start() != 0) return;
+    /* P02首图及面板收尾成功才开放调度；默认图没有实际图库槽，不从NVS cur猜游标。 */
+    if (local_rule_start(-1) != 0) return;
 }

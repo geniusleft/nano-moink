@@ -727,12 +727,14 @@ ok("R1.3.2 固件侧：旧「唤醒即切图 / pending 未清」逻辑已移除"
    mainC.indexOf("bool pending = s_woken_by_btn") < 0
    && mainC.indexOf("waiting") < 0
    && mainC.indexOf("btn: single click (wake only)") >= 0);
-ok("P03 启动不创建旧任务，首图就绪后装配local分钟骨架",
+ok("P03 启动不创建旧任务，首图就绪后传实际槽或默认游标",
    !/\bxTaskCreate\s*\(/.test(appMain)
    && appMain.indexOf("epd_init()") < appMain.indexOf("if (frame_init() != 0) return;")
    && appMain.indexOf("if (frame_init() != 0) return;") < appMain.indexOf("boot_card_show()")
    && (appMain.match(/\bboot_card_show\s*\(/g) || []).length === 1
    && (appMain.match(/\blocal_rule_start\s*\(/g) || []).length === 2
+   && appMain.includes("local_rule_start(slot)")
+   && appMain.includes("local_rule_start(-1)")
    && componentCmake.includes('"local_rule.c"'));
 ok("R1.3.0 页面：图库卡片 + 大图预览层元素",
    page.indexOf('id="galGrid"') >= 0 && page.indexOf('id="carouselClear"') >= 0

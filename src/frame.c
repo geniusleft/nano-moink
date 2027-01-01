@@ -567,7 +567,7 @@ esp_err_t frame_upload_handler(httpd_req_t *req)
 
 /* R1.3.0 轮播切图：读 store 槽 -> 校验几何 -> 整屏显示。
    直接 mmap 该槽，不再经 RAM 中转。显示后送面板深睡。 */
-static int frame_display_slot_common(int slot, bool *started)
+static int frame_display_slot_common(int slot, bool *started, bool single_attempt)
 {
     if (started) *started = false;
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
@@ -615,7 +615,8 @@ static int frame_display_slot_common(int slot, bool *started)
     /* P02只在未进入驱动前允许默认回落，驱动失败可能已改变物理画面，不能二刷。
        当前启动不启用图库写消费者，校验后到映射显示期间原槽保持只读稳定。 */
     if (started) *started = true;
-    int r = epd_display_2bpp_wh((const uint8_t *)p + 16, w, h);
+    int r = single_attempt ? epd_display_2bpp_wh_once((const uint8_t *)p + 16, w, h)
+                           : epd_display_2bpp_wh((const uint8_t *)p + 16, w, h);
     esp_partition_munmap(hh);
     xSemaphoreGive(s_fb_mutex);
     if (r == 0) r = epd_panel_deep_sleep();
@@ -624,10 +625,15 @@ static int frame_display_slot_common(int slot, bool *started)
 
 int frame_display_slot(int slot)
 {
-    return frame_display_slot_common(slot, NULL);
+    return frame_display_slot_common(slot, NULL, false);
 }
 
 int frame_display_boot_slot(int slot, bool *started)
 {
-    return frame_display_slot_common(slot, started);
+    return frame_display_slot_common(slot, started, false);
+}
+
+int frame_display_rotate_slot(int slot)
+{
+    return frame_display_slot_common(slot, NULL, true);
 }
