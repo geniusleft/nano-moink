@@ -1,8 +1,8 @@
 /*
  * 墨印 · MoInk — 固件主装配（R 系列，重构版）
  *
- * 职责一句话：保留已有 STA、图片显示及电源底座；AP、旧 Web、应用 OTA 已退出。
- * 画面全部由页面在浏览器里合成。没有固件端图像处理、没有拉图、没有云端协议。
+ * 职责一句话：通电显示内置指导图与稳定ID，保留图片及电源底座。
+ * P01启动不联网、不启动旧显示消费者；AP、旧Web、应用OTA已退出。
  *
  * 模块分工：
  *   epd_drv   屏驱动（A0/A1；引脚 R1.2.2 起运行时可配）
@@ -22,6 +22,8 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+/* SDK默认只编译ERROR；局部保留WARN，避免非A1警告被编译掉，不放大全局日志。 */
+#define LOG_LOCAL_LEVEL ESP_LOG_WARN
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -47,6 +49,7 @@
 #include "status_led.h"
 #include "store.h"
 #include "net_fetch.h"
+#include "boot_card.h"
 
 #include "diag.h"           /* 临时诊断（MOINK_DIAG），定位完置 0 */
 
@@ -1398,145 +1401,44 @@ void app_main(void)
        详见 docs/方案-USB供电防倒灌-自锁门控.md 与 CONTRACT §5.4。 */
     power_lock_gpio_init();
 
-    /* ★ 帧缓冲必须在这里抢（R1.3.5 修启动 OOM）：NVS / settings / 任务栈 /
-       WiFi 初始化会把 DRAM 大块切碎，实测到 frame_init() 时最大连续块只剩
-       118,784 B < 120,000 B，直接 abort 进重启循环。此刻最大块 126,976 B，
-       是全程唯一还够用的时刻。 */
+    /* 正常路径不输出应用日志；保留失败及owner要求的非A1警告。 */
+    esp_log_level_set("*", ESP_LOG_WARN);
     frame_prealloc();
 
-    ESP_LOGI(TAG, "=== MoInk %s | 4-color | ap + unified upgrade ===", MOINK_VERSION);
-    ESP_LOGE(TAG, "[hw] %s", MOINK_HW_MARKER);   /* 同时把 OTA 校验标记压进镜像 */
-    /* 诊断（R1.3.5）：日志级别被压到 ERROR，这里用 LOGE 保证能看见。
-       三处采样点 = 最早 / 分配帧缓冲前 / 起 WiFi 后，用来定位内存被谁吃掉。 */
-    ESP_LOGE(TAG, "[heap] boot    free=%u largest=%u min=%u",
-             (unsigned)esp_get_free_heap_size(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-             (unsigned)esp_get_minimum_free_heap_size());
-
-    /* NVS */
+    /* 不以擦NVS恢复初始化：保住既有A1/用户设置，失败即停，不无限重试。 */
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ESP_ERROR_CHECK(nvs_flash_init());
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(err));
+        return;
     }
+    if (settings_init() != ESP_OK) return;
+    power_lock_boot();
 
-    settings_init();
-    netdata_init();     /* 时区 + 天气数据层（R1.4.3） */
-    screen_init();      /* 模板 / 自动刷新配置（独立 NVS 键） */
-
-    /* ★ 电源判据（R1.3.6）：必须在 settings_init() 之后 —— 判据要读运行时解析
-       出来的唤醒脚。冷启动只认按键（按键松 = 有外部电源 = 不自锁），运行中靠
-       200 ms 轮询。 */
-    bool self_locked = power_lock_boot();
-    ESP_LOGE(TAG, "[pwr] self_lock=%d usb=%d reason=%d",
-             (int)self_locked, (int)power_usb_powered(), (int)esp_reset_reason());
-
-    /* 唤醒来源：GPIO = 按键，TIMER = 定时自动唤醒，位图 0 = 上电/复位。
-       放在 settings_init() 之后，日志才能打出运行时解析出的唤醒脚。 */
     s_wake_bits = power_wakeup_causes();
     s_wake_src  = wake_src_from_bits(s_wake_bits);
-    /* Issue #15：主动软重启（power_restart）的醒来不是定时唤醒 —— 取走 RTC 标记，
-       强制按上电/复位处理，避免 auto_wake / 自动切图 / 立即回睡误触发。 */
     if (power_take_soft_restart()) {
         s_wake_bits = 0;
         s_wake_src  = WAKE_SRC_POWER_ON;
-        ESP_LOGI(TAG, "soft restart -> power-on wake");
-    }
-    /* 主控深睡已退出，不再建立回睡窗口或跨深睡刷新档期。 */
-    switch (s_wake_src) {
-    case WAKE_SRC_BUTTON:
-        ESP_LOGI(TAG, "wake src: button (GPIO%u)", settings_pins()->v[PIN_IDX_WAKE]);
-        /* 这一击只用于唤醒、不自动切图；语义见 button_task 顶部注释。 */
-        break;
-    case WAKE_SRC_TIMER:
-        ESP_LOGI(TAG, "wake src: timer (auto wake)");
-        break;
-    case WAKE_SRC_POWER_ON:
-        ESP_LOGI(TAG, "wake src: power-on/reset (reset reason %d)",
-                 (int)esp_reset_reason());
-        break;
-    default:
-        ESP_LOGI(TAG, "wake src: other (bits 0x%lx)", (unsigned long)s_wake_bits);
-        break;
     }
 
-    power_init();       /* 配好按键脚与电池 ADC，按键任务依赖它 */
-    status_led_init();  /* 飞线版：GPIO8 按键反馈灯（运行期才配，避开 strapping）；新整合板已在前文初始化 */
-    power_usb_monitor_start();   /* 2026-11-17：仅 FPC 老排线建 200 ms USB 轮询 */
-
-    /* 按键识别尽早启动（上电后约 0.3 s）：双击的第二击才来得及被采样到。
-       本任务只投事件、不刷屏，display_task 就绪前投来的事件先在队列里排着。 */
-    s_ui_q = xQueueCreate(UI_QUEUE_LEN, sizeof(ui_msg_t));
-    if (s_ui_q == NULL) {
-        ESP_LOGE(TAG, "ui queue create failed");
-    }
-    xTaskCreate(button_task, "button", 3072, NULL, 6, NULL);
-
-    store_init();       /* 轮播存储底座（FB-017 第一部分）：只探测，不写入 */
+    power_init();
+    status_led_init();
+    power_usb_monitor_start();
 
     if (epd_init() != 0) {
-        ESP_LOGE(TAG, "EPD init failed");
+        ESP_LOGE(TAG, "EPD init failed (%s)", MOINK_HW_MARKER);
+        return;
     }
-    epd_set_panel((epd_panel_t)settings_get()->panel);
+    if (settings_get()->panel != EPD_PANEL_A1)
+        ESP_LOGW(TAG, "panel is not A1; keeping NVS selection");
+    if (epd_set_panel((epd_panel_t)settings_get()->panel) != 0) {
+        ESP_LOGE(TAG, "EPD panel selection failed");
+        return;
+    }
     epd_set_vrot(settings_get()->vrot != 0);
 
-    ESP_LOGE(TAG, "[heap] pre-fb  free=%u largest=%u min=%u",
-             (unsigned)esp_get_free_heap_size(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-             (unsigned)esp_get_minimum_free_heap_size());
-
     frame_init();
-    netif_sta_init();
-    /* 只保留已有 STA 连接任务；不启动热点、门户 DNS 或 NAPT。 */
-    netif_sta_start();
-
-    ESP_LOGE(TAG, "[heap] post-net free=%u largest=%u min=%u",
-             (unsigned)esp_get_free_heap_size(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
-             (unsigned)esp_get_minimum_free_heap_size());
-
-    /* 旧 Web 不再启动监听；frame/显示任务继续保留。 */
-
-    /* R1.4.3-21：开机等 STA 建链后取一次天气 —— 复用页面「取天气」那个任务，
-       只多传一个等待时长。看板节奏开着时 screen_task 自己会取；按键唤醒不取。 */
-    if (s_wake_src != WAKE_SRC_BUTTON && !screen_auto_enabled() &&
-        settings_get()->net_on && settings_wifi_count() > 0) {
-        if (xTaskCreate(wx_task, "wx", 8192, (void *)(uintptr_t)20000, 4, NULL) != pdPASS)
-            ESP_LOGW(TAG, "boot wx task create failed");
-    }
-
-    xTaskCreate(frame_task, "frame", 4096, NULL, 5, NULL);
-#if MOINK_DIAG
-    xTaskCreate(diag_hb_task, "diag_hb", 3072, NULL, 1, NULL);   /* 临时诊断 */
-#endif
-    /* 刷屏任务最后启动：store / epd / frame 全部就绪后才可能消费到切图事件 */
-    /* R1.4.0：display_task 现在可能直接跑远程取图（HTTP 客户端 + 帧校验），
-       4 KB 栈不够，提到 6 KB。 */
-    xTaskCreate(display_task, "display", 6144, NULL, 4, NULL);
-
-    /* R1.3.3：定时唤醒后自动切到下一张（默认开启，页面可关）。
-       事件先入队，display_task 起来即消费；图库为空时 carousel_next 自行返回。 */
-    if (s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show) {
-        if (screen_auto_enabled()) {
-            ESP_LOGI(TAG, "timer wake: auto screen template");
-        } else {
-            ESP_LOGI(TAG, "timer wake: auto carousel next");
-            ui_post(UI_EV_CAROUSEL_NEXT);
-        }
-    }
-
-    /* 自动刷新：等 WiFi 就绪后对时、取天气、渲染、整帧刷新。
-       R1.4.3-17：**按键唤醒不重绘** —— 用户只是看一眼屏，水墨屏本来就留着上一帧；
-       按键唤醒时 WiFi 还没连上，重绘只会把天气刷成「等待更新」，观感更差。
-       定时唤醒（自动刷新） / 上电复位照旧渲染。 */
-    if (s_wake_src != WAKE_SRC_BUTTON) {
-        screen_boot();
-    } else {
-        ESP_LOGI(TAG, "button wake: keep last frame, skip auto render");
-    }
-
-    /* 应用 OTA 已退出，不再启动取消回滚的确认任务；USB ROM 刷写与物理分区保持原样。 */
-
-    ESP_LOGI(TAG, "ready: STA initialized, AP retired (heap %lu)",
-             (unsigned long)esp_get_free_heap_size());
+    /* 不启动screen/weather、STA或button/frame/display消费者，避免旧NVS设置
+       与按键事件覆盖首图。共享源码暂留；app_main返回后FreeRTOS继续常驻。 */
+    if (boot_card_show() != 0) return;
 }

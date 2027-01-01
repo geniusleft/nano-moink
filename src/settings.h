@@ -147,7 +147,8 @@ typedef struct {
     uint8_t     setup_done;
 } moink_settings_t;
 
-void settings_init(void);
+/* 启动只读继承NVS，不创建命名空间或执行旧默认值迁移；读取失败返回错误。 */
+esp_err_t settings_init(void);
 const moink_settings_t *settings_get(void);
 
 /* 各 setter 立即写 NVS；失败仅告警不影响 RAM 态。 */

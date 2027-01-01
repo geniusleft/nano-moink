@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""P01 host checks: real canvas/fb rendering, startup gates and read-only NVS."""
+import binascii
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+
+LOG_HEADER = """
+#include <stdio.h>
+#define ESP_LOGE(tag, ...) ((void)(tag))
+#define ESP_LOGW(tag, ...) ((void)(tag))
+#define ESP_LOGI(tag, ...) ((void)(tag))
+"""
+ERR_HEADER = """
+#ifndef TEST_ESP_ERR_H
+#define TEST_ESP_ERR_H
+typedef int esp_err_t;
+#define ESP_OK 0
+#define ESP_ERR_NVS_NOT_FOUND 1
+static inline const char *esp_err_to_name(int err) { (void)err; return "test"; }
+#endif
+"""
+
+CARD_TEST = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "boot_card.h"
+#include "display_driver.h"
+#include "frame.h"
+#include "font_bitmap.h"
+
+static unsigned char blob[106000], previous[106000];
+static int used, begins, commits, aborts, reads, appends;
+static int read_fail, begin_fail, append_fail, commit_fail;
+static unsigned char mac[6] = {0x10, 0x20, 0x30, 0xA1, 0xB2, 0xC3};
+
+int esp_efuse_mac_get_default(unsigned char *out) {
+    reads++;
+    memcpy(out, mac, 6);
+    return read_fail;
+}
+int frame_blob_begin(size_t n) {
+    begins++;
+    assert(n == sizeof(blob));
+    used = 0;
+    return begin_fail;
+}
+int frame_blob_append(const void *p, int n) {
+    if (++appends == append_fail) return -1;
+    assert(used + n <= (int)sizeof(blob));
+    memcpy(blob + used, p, n);
+    used += n;
+    return 0;
+}
+void frame_blob_abort(void) { aborts++; }
+int frame_blob_commit_display(uint16_t w, uint16_t h) {
+    commits++;
+    assert(w == 768 && h == 552 && used == sizeof(blob));
+    return commit_fail;
+}
+static void reset(void) {
+    begins = commits = aborts = reads = appends = 0;
+    read_fail = begin_fail = append_fail = commit_fail = 0;
+}
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    for (const char *p = "starting...ID: A1B2C3"; *p; p++)
+        assert(manual_font_lookup((unsigned char)*p));
+    reset();
+    assert(boot_card_show() == 0);
+    assert(reads == 1 && begins == 1 && commits == 1 && aborts == 0);
+    memcpy(previous, blob, sizeof(blob));
+    FILE *f = fopen(argv[1], "wb");
+    assert(f && fwrite(blob, 1, sizeof(blob), f) == sizeof(blob));
+    assert(fclose(f) == 0);
+    reset();
+    assert(boot_card_show() == 0);
+    assert(reads == 1 && commits == 1 && !memcmp(previous, blob, sizeof(blob)));
+    mac[5] = 0xC4;
+    reset();
+    assert(boot_card_show() == 0 && commits == 1);
+    assert(memcmp(previous, blob, sizeof(blob)));
+    mac[5] = 0xC3;
+    reset(); read_fail = -1;
+    assert(boot_card_show() != 0 && reads == 1 && begins == 0 && commits == 0);
+    reset(); begin_fail = -1;
+    assert(boot_card_show() != 0 && begins == 1 && commits == 0 && aborts == 0);
+    reset(); append_fail = 1;
+    assert(boot_card_show() != 0 && commits == 0 && aborts == 1);
+    reset(); append_fail = 100;
+    assert(boot_card_show() != 0 && commits == 0 && aborts == 1);
+    reset(); commit_fail = -1;
+    assert(boot_card_show() != 0 && commits == 1 && aborts == 0);
+    reset();
+    assert(boot_card_show() == 0 && commits == 1);
+    assert(!memcmp(previous, blob, sizeof(blob)));
+    assert(fb_render_frame(NULL) != 0);
+    puts("real canvas/fb: stable ID, changed ID, one commit, failure cleanup PASS");
+}
+"""
+
+STARTUP_TEST = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#define ESP_OK 0
+#define ESP_LOG_WARN 2
+#define EPD_PANEL_A1 1
+#define MOINK_HW_MARKER "MOINK_HW_VARIANT:fly"
+#define WAKE_SRC_POWER_ON 0
+typedef int esp_err_t;
+typedef int epd_panel_t;
+static const char *TAG = "test";
+static int s_wake_bits, s_wake_src;
+static struct { int panel, vrot, wake_s, wake_show, net_on, auto_on; } cfg;
+static int nvs_error, settings_error, epd_error, panel_error, card_error;
+static int card_calls, frame_calls, warns, errors, lock_calls, monitor_calls;
+static int selected_panel, selected_vrot, wake_bits;
+#define ESP_LOGE(tag, ...) ((void)(tag), errors++)
+#define ESP_LOGW(tag, ...) ((void)(tag), warns++)
+static void power_lock_gpio_init(void) {}
+static void esp_log_level_set(const char *tag, int level) { (void)tag; (void)level; }
+static void frame_prealloc(void) {}
+static int nvs_flash_init(void) { return nvs_error; }
+static const char *esp_err_to_name(int e) { (void)e; return "test"; }
+static int settings_init(void) { return settings_error; }
+static int power_lock_boot(void) { lock_calls++; return 0; }
+static int power_wakeup_causes(void) { return wake_bits; }
+static int wake_src_from_bits(int bits) { return bits; }
+static int power_take_soft_restart(void) { return 0; }
+static void power_init(void) {}
+static void status_led_init(void) {}
+static void power_usb_monitor_start(void) { monitor_calls++; }
+static int epd_init(void) { return epd_error; }
+#define settings_get() (&cfg)
+static int epd_set_panel(int p) { selected_panel = p; return panel_error; }
+static void epd_set_vrot(bool on) { selected_vrot = on; }
+static void frame_init(void) { frame_calls++; }
+static int boot_card_show(void) { card_calls++; return card_error; }
+"""
+
+STARTUP_CASES = r"""
+static void reset(void) {
+    nvs_error = settings_error = epd_error = panel_error = card_error = 0;
+    card_calls = frame_calls = warns = errors = lock_calls = monitor_calls = 0;
+}
+int main(void) {
+    cfg.panel = 1; cfg.vrot = 1;
+    cfg.wake_s = 60; cfg.wake_show = cfg.net_on = cfg.auto_on = 1;
+    for (wake_bits = 0; wake_bits < 3; wake_bits++) {
+        reset(); app_main();
+        assert(card_calls == 1 && frame_calls == 1 && lock_calls == 1);
+        assert(monitor_calls == 1 && selected_panel == 1 && selected_vrot == 1);
+        assert(warns == 0 && errors == 0);
+    }
+    cfg.panel = 0;
+    reset(); app_main();
+    assert(warns == 1 && card_calls == 1 && selected_panel == 0 && cfg.panel == 0);
+    cfg.panel = 1;
+    for (int e = 1; e <= 3; e++) {
+        reset(); nvs_error = e; app_main();
+        assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+    }
+    reset(); settings_error = -1; app_main();
+    assert(card_calls == 0 && frame_calls == 0);
+    reset(); epd_error = -1; app_main();
+    assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 1 && errors == 1);
+    reset(); panel_error = -1; app_main();
+    assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+    reset(); card_error = -1; app_main();
+    assert(card_calls == 1 && frame_calls == 1);
+}
+"""
+
+
+def write_png(path, pixels):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(
+            ">I", binascii.crc32(kind + data) & 0xFFFFFFFF)
+    rgb = ((0, 0, 0), (255, 255, 255), (255, 210, 0), (220, 0, 0))
+    rows = b"".join(b"\0" + bytes(v for p in row for v in rgb[p]) for row in pixels)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(
+        b"IHDR", struct.pack(">IIBBBBB", 768, 552, 8, 2, 0, 0, 0)) +
+        chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+class BootCardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        self.compiler = shutil.which("cc")
+        self.assertIsNotNone(self.compiler, "host C compiler is required")
+
+    def compile_run(self, code, sources=(), args=(), flags=()):
+        harness = self.work / "test.c"
+        harness.write_text(code)
+        binary = self.work / "test"
+        subprocess.run([self.compiler, "-std=c11", "-Werror=implicit-function-declaration",
+                        *flags, "-I", str(self.work), "-I", str(SRC), str(harness),
+                        *(str(SRC / name) for name in sources), "-lm",
+                        "-o", str(binary)], check=True)
+        subprocess.run([str(binary), *map(str, args)], check=True)
+
+    def test_real_render_and_failures(self):
+        (self.work / "esp_err.h").write_text(ERR_HEADER)
+        (self.work / "esp_log.h").write_text(LOG_HEADER)
+        (self.work / "esp_mac.h").write_text(
+            '#include "esp_err.h"\nint esp_efuse_mac_get_default(unsigned char *out);\n')
+        (self.work / "esp_http_server.h").write_text(
+            '#include <stdbool.h>\n#include "esp_err.h"\ntypedef struct httpd_req httpd_req_t;\n')
+        frame = self.work / "card.bin"
+        self.compile_run(CARD_TEST, ("boot_card.c", "fb.c", "manual_canvas.c",
+                                    "rotation.c", "font_bitmap.c"), (frame,),
+                         ("-DESP_PLATFORM", "-include", "stddef.h"))
+        data = frame.read_bytes()
+        self.assertEqual(len(data), 106000)
+        self.assertEqual(data[:3], b"\xA5\x5A\x01")
+        self.assertEqual(struct.unpack(">HHI", data[4:12]), (768, 552, 105984))
+        self.assertEqual(int.from_bytes(data[12:14], "big"),
+                         binascii.crc_hqx(data[16:], 0xFFFF))
+        pixels = []
+        for y in range(552):
+            row = []
+            for x in range(768):
+                r, col = 551 - y, 767 - x
+                row.append((data[16 + r * 192 + col // 4] >> (6 - 2 * (col % 4))) & 3)
+            pixels.append(row)
+        self.assertEqual(set(p for row in pixels for p in row), {0, 1})
+        self.assertTrue(any(p == 0 for row in pixels[196:244] for p in row[48:400]))
+        self.assertTrue(any(p == 0 for row in pixels[292:340] for p in row[48:400]))
+        self.assertTrue(all(p == 1 for row in pixels[:190] for p in row))
+        output = os.environ.get("P01_TEST_OUTPUT_DIR")
+        if output:
+            directory = Path(output)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "p01-card.bin").write_bytes(data)
+            write_png(directory / "p01-card.png", pixels)
+
+    def test_actual_startup_with_old_settings_and_failures(self):
+        main = (SRC / "main.c").read_text()
+        self.assertLess(main.index("#define LOG_LOCAL_LEVEL ESP_LOG_WARN"),
+                        main.index('#include "esp_log.h"'))
+        startup = main[main.index("void app_main(void)"):]
+        self.compile_run(STARTUP_TEST + startup + STARTUP_CASES)
+
+    def test_actual_commit_releases_resources_on_failure(self):
+        frame = (SRC / "frame.c").read_text()
+        commit = frame[frame.index("int frame_blob_commit_display("):
+                       frame.index("/* ---------------- 生命周期")]
+        mocks = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#define FRAME_HDR_LEN 16
+static uint16_t s_fw, s_fh;
+static int s_fb_mutex, flush_error, map_error, driver_error, sleep_error;
+static int maps, displays, unmaps, releases, sleeps;
+static uint8_t buffer[106000];
+static int scr_flush(void) { return flush_error; }
+static const uint8_t *frame_blob_map(void) {
+    maps++; return map_error ? NULL : buffer;
+}
+static int epd_display_2bpp_wh(const uint8_t *p, int w, int h) {
+    assert(p == buffer + FRAME_HDR_LEN && w == 768 && h == 552);
+    displays++; return driver_error;
+}
+static void scr_unmap(void) { unmaps++; }
+static void xSemaphoreGive(int mutex) { (void)mutex; releases++; }
+static int epd_panel_deep_sleep(void) { sleeps++; return sleep_error; }
+"""
+        cases = r"""
+int main(void) {
+    for (int failure = 0; failure < 5; failure++) {
+        maps = displays = unmaps = releases = sleeps = 0;
+        flush_error = failure == 1;
+        map_error = failure == 2;
+        driver_error = failure == 3;
+        sleep_error = failure == 4;
+        int r = frame_blob_commit_display(768, 552);
+        assert((r == 0) == (failure == 0));
+        assert(unmaps == 1 && releases == 1 && sleeps == (failure == 0 || failure == 4));
+        assert(maps == (failure != 1));
+        assert(displays == (failure == 0 || failure == 3 || failure == 4));
+    }
+}
+"""
+        self.compile_run(mocks + commit + cases)
+
+    def test_real_driver_command_faults_reach_frame(self):
+        for directory in ("driver", "freertos"):
+            (self.work / directory).mkdir()
+        (self.work / "esp_err.h").write_text(
+            ERR_HEADER + "\n#include <assert.h>\n#define ESP_ERROR_CHECK(e) assert((e) == ESP_OK)\n")
+        (self.work / "esp_log.h").write_text(
+            LOG_HEADER + "\n#define ESP_LOGD(tag, ...) ((void)(tag))\n")
+        (self.work / "driver/gpio.h").write_text("""
+#ifndef TEST_GPIO_H
+#define TEST_GPIO_H
+#include <stdint.h>
+typedef struct {
+    uint64_t pin_bit_mask;
+    int mode, pull_up_en, pull_down_en, intr_type;
+} gpio_config_t;
+#define GPIO_MODE_OUTPUT 1
+#define GPIO_MODE_INPUT 0
+#define GPIO_PULLUP_DISABLE 0
+#define GPIO_PULLDOWN_DISABLE 0
+#define GPIO_INTR_DISABLE 0
+int gpio_set_level(int pin, int level);
+int gpio_get_level(int pin);
+int gpio_config(const gpio_config_t *config);
+#endif
+""")
+        (self.work / "driver/spi_master.h").write_text("""
+#include <stddef.h>
+#include "esp_err.h"
+typedef int spi_device_handle_t;
+typedef struct { size_t length; const void *tx_buffer; } spi_transaction_t;
+typedef struct {
+    int mosi_io_num, miso_io_num, sclk_io_num, quadwp_io_num, quadhd_io_num, max_transfer_sz;
+} spi_bus_config_t;
+typedef struct { int clock_speed_hz, mode, spics_io_num, queue_size; } spi_device_interface_config_t;
+#define SPI2_HOST 2
+#define SPI_DMA_CH_AUTO 0
+int spi_device_polling_transmit(spi_device_handle_t handle, spi_transaction_t *transaction);
+int spi_bus_initialize(int host, const spi_bus_config_t *config, int dma);
+int spi_bus_add_device(int host, const spi_device_interface_config_t *config, spi_device_handle_t *handle);
+""")
+        (self.work / "esp_timer.h").write_text(
+            "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n")
+        (self.work / "esp_rom_sys.h").write_text("void esp_rom_delay_us(unsigned us);\n")
+        (self.work / "freertos/FreeRTOS.h").write_text("#define pdMS_TO_TICKS(ms) (ms)\n")
+        (self.work / "freertos/task.h").write_text("void vTaskDelay(unsigned ticks);\n")
+        frame = (SRC / "frame.c").read_text()
+        commit = frame[frame.index("int frame_blob_commit_display("):
+                       frame.index("/* ---------------- 生命周期")]
+        code = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "epd_drv.c"
+static int dc, cs = 1, current_cmd = -1, busy_reads, fail_cmd = -1, fail_data;
+static int fail_at, cmd_counts[256], injected, busy_cmd = -2, no_edge;
+static int row_fail, rows, reset_count;
+static int64_t clock_us;
+static uint8_t blob[106000];
+static uint16_t s_fw, s_fh;
+static int s_fb_mutex, unmaps, releases, frame_maps;
+#define FRAME_HDR_LEN 16
+
+const pin_cfg_t *settings_pins(void) {
+    static const pin_cfg_t pins = {{0, 5, 4, 6, 7, 1, 3, 10}};
+    return &pins;
+}
+int gpio_config(const gpio_config_t *config) { (void)config; return 0; }
+int gpio_set_level(int pin, int level) {
+    if (pin == 1) dc = level;
+    if (pin == 7) cs = level;
+    if (pin == 3 && level == 0) {
+        reset_count++; current_cmd = -1; busy_reads = 0;
+    }
+    return 0;
+}
+int gpio_get_level(int pin) {
+    assert(pin == 10);
+    if (current_cmd == busy_cmd) return 0;
+    if (current_cmd == 0x12) return no_edge ? 1 : (++busy_reads == 1 ? 0 : 1);
+    return 1;
+}
+void vTaskDelay(unsigned ticks) { clock_us += (int64_t)ticks * 1000; }
+void esp_rom_delay_us(unsigned us) { clock_us += us; }
+int64_t esp_timer_get_time(void) { clock_us += 1000; return clock_us; }
+int spi_bus_initialize(int host, const spi_bus_config_t *config, int dma) {
+    (void)host; (void)config; (void)dma; return 0;
+}
+int spi_bus_add_device(int host, const spi_device_interface_config_t *config, spi_device_handle_t *handle) {
+    (void)host; (void)config; *handle = 1; return 0;
+}
+int spi_device_polling_transmit(spi_device_handle_t handle, spi_transaction_t *t) {
+    (void)handle;
+    assert(cs == 0);
+    if (dc == 0) {
+        assert(t->length == 8);
+        current_cmd = *(const uint8_t *)t->tx_buffer;
+        cmd_counts[current_cmd]++;
+        busy_reads = 0;
+    } else if (current_cmd == 0x10) {
+        rows++;
+        if (row_fail) { injected++; return -1; }
+    }
+    if (current_cmd == fail_cmd && dc == fail_data &&
+        cmd_counts[current_cmd] >= fail_at) {
+        injected++;
+        return -1;
+    }
+    return 0;
+}
+static int scr_flush(void) { return 0; }
+static const uint8_t *frame_blob_map(void) { frame_maps++; return blob; }
+static void scr_unmap(void) { unmaps++; }
+static void xSemaphoreGive(int mutex) { (void)mutex; releases++; }
+static void reset_test(void) {
+    memset(cmd_counts, 0, sizeof(cmd_counts));
+    dc = 0; cs = 1; current_cmd = fail_cmd = -1;
+    fail_data = 0; fail_at = 1; busy_cmd = -2; no_edge = 0;
+    injected = busy_reads = rows = row_fail = reset_count = 0;
+    clock_us = 0; unmaps = releases = frame_maps = 0;
+}
+"""
+        cases = r"""
+static void assert_frame_failure(void) {
+    assert(frame_blob_commit_display(768, 552) != 0);
+    assert(unmaps == 1 && releases == 1 && frame_maps == 1 && cs == 1);
+}
+int main(void) {
+    assert(epd_init() == 0);
+    int cases = 0;
+    for (int panel = 0; panel <= 1; panel++) {
+        assert(epd_set_panel(panel) == 0);
+        reset_test();
+        assert(frame_blob_commit_display(768, 552) == 0);
+        assert(cmd_counts[0x12] == 1 && cmd_counts[0x02] == 1 && cmd_counts[0x07] == 1);
+        assert(unmaps == 1 && releases == 1 && rows == 552);
+        int baseline[256];
+        memcpy(baseline, cmd_counts, sizeof(baseline));
+        reset_test();
+        prepare_geom(768, 552);
+        assert(epd_panel_init() == 0);
+        int init_commands[256];
+        memcpy(init_commands, cmd_counts, sizeof(init_commands));
+        /* 单独调用真实初始化函数，避免后续同名命令的失败掩盖初始化吞错。 */
+        for (int command = 0; command < 256; command++) {
+            if (!init_commands[command]) continue;
+            for (int data = 0; data <= 1; data++) {
+                if (data && command == 0x04) continue;
+                reset_test(); fail_cmd = command; fail_data = data;
+                assert(epd_panel_init() != 0 && injected == 1 && cs == 1);
+                cases++;
+            }
+        }
+        const int write_commands[] = {0x04, 0x83, 0x10};
+        for (unsigned i = 0; i < sizeof(write_commands) / sizeof(write_commands[0]); i++) {
+            int command = write_commands[i];
+            for (int data = 0; data <= 1; data++) {
+                if (data && command != 0x83) continue;
+                reset_test(); fail_cmd = command; fail_data = data;
+                assert(epd_write_frame_2bpp(blob + 16) != 0);
+                assert(injected == 1 && rows == 0 && cs == 1);
+                cases++;
+            }
+        }
+        /* 每个真实命令的命令/数据事务都注入；0x10只有命令事务，像素数据另测。 */
+        for (int command = 0; command < 256; command++) {
+            if (!baseline[command]) continue;
+            for (int data = 0; data <= 1; data++) {
+                if (data && (command == 0x04 || command == 0x10)) continue;
+                reset_test(); fail_cmd = command; fail_data = data;
+                assert_frame_failure();
+                assert(injected > 0);
+                if (command == 0x02 || command == 0x07) {
+                    assert(cmd_counts[0x12] == 1 && cmd_counts[0x02] == 1);
+                    assert(cmd_counts[0x07] == (command == 0x07));
+                } else {
+                    assert(cmd_counts[0x12] == (command == 0x12 ? 3 : 0));
+                    assert(cmd_counts[0x02] == 0 && cmd_counts[0x07] == 0);
+                }
+                cases++;
+            }
+        }
+        /* 多次上电/窗口的最后一次也必须被检查，不能仅覆盖初始化的同名命令。 */
+        const int repeated[] = {0x04, 0x83, 0x10};
+        for (unsigned i = 0; i < sizeof(repeated) / sizeof(repeated[0]); i++) {
+            int command = repeated[i];
+            for (int data = 0; data <= (command == 0x83); data++) {
+                reset_test(); fail_cmd = command; fail_data = data;
+                fail_at = baseline[command];
+                assert_frame_failure();
+                assert(injected > 0 && cmd_counts[0x12] == 0);
+                cases++;
+            }
+        }
+        reset_test(); row_fail = 1;
+        assert_frame_failure();
+        assert(injected > 0 && cmd_counts[0x12] == 0);
+        cases++;
+        /* 初始化、上电、刷新释放、关电释放及刷新无下降沿都不是成功。 */
+        const int busy_phases[] = {-1, 0x04, 0x12, 0x02};
+        for (unsigned i = 0; i < sizeof(busy_phases) / sizeof(busy_phases[0]); i++) {
+            reset_test(); busy_cmd = busy_phases[i];
+            assert_frame_failure();
+            if (busy_cmd == 0x02)
+                assert(cmd_counts[0x12] == 1 && cmd_counts[0x02] == 1 && cmd_counts[0x07] == 0);
+            cases++;
+        }
+        reset_test(); no_edge = 1;
+        assert_frame_failure();
+        assert(cmd_counts[0x02] == 0 && cmd_counts[0x07] == 0);
+        cases++;
+    }
+    /* A1专属函数第二次复位后的BUSY检查，以真实函数直接验证。 */
+    reset_test(); busy_cmd = -1;
+    assert(epd_panel_init_a1() != 0 && cmd_counts[0xAA] == 0);
+    printf("real driver/SPI: %d command/data/BUSY cases + A1 init BUSY PASS\n", cases);
+}
+"""
+        self.compile_run(code + commit + cases, flags=("-DMOINK_HW=1",))
+
+    def test_actual_readonly_settings_and_failures(self):
+        (self.work / "esp_err.h").write_text(ERR_HEADER)
+        (self.work / "esp_log.h").write_text(LOG_HEADER)
+        (self.work / "nvs_flash.h").write_text('#include "esp_err.h"\n')
+        (self.work / "nvs.h").write_text("""
+#include <stdint.h>
+#include <stddef.h>
+#include "esp_err.h"
+typedef int nvs_handle_t;
+#define NVS_READONLY 0
+static int open_error, read_error, closes, panel = 1, vrot = 1;
+static const char *bad_key;
+static int nvs_open(const char *name, int mode, nvs_handle_t *h) {
+    (void)name; assert(mode == NVS_READONLY); *h = 1; return open_error;
+}
+static void nvs_close(nvs_handle_t h) { (void)h; closes++; }
+static int nvs_get_u8(int h, const char *key, uint8_t *out) {
+    (void)h;
+    if (bad_key && !strcmp(key, bad_key)) return read_error;
+    if (!strcmp(key, "panel")) { *out = panel; return ESP_OK; }
+    if (!strcmp(key, "vrot")) { *out = vrot; return ESP_OK; }
+    return ESP_ERR_NVS_NOT_FOUND;
+}
+static int nvs_get_u32(int h, const char *key, uint32_t *out) {
+    (void)h; (void)key; (void)out; return ESP_ERR_NVS_NOT_FOUND;
+}
+static int nvs_get_str(int h, const char *key, char *out, size_t *n) {
+    (void)h; (void)key; (void)out; (void)n; return ESP_ERR_NVS_NOT_FOUND;
+}
+static int nvs_get_blob(int h, const char *key, void *out, size_t *n) {
+    (void)h; (void)key; (void)out; (void)n; return ESP_ERR_NVS_NOT_FOUND;
+}
+""")
+        settings = (SRC / "settings.c").read_text()
+        init = settings[settings.index("esp_err_t settings_init(void)"):
+                        settings.index("const moink_settings_t *settings_get")]
+        self.assertIn("nvs_open(NVS_NS, NVS_READONLY", init)
+        self.assertIn("err == ESP_ERR_NVS_NOT_FOUND", init)
+        self.assertNotRegex(init, r"\bnvs_(?:set_\w+|commit|erase_\w+)\s*\(")
+        startup = (SRC / "main.c").read_text().split("void app_main(void)", 1)[1]
+        self.assertNotIn("nvs_flash_erase(", startup)
+        readonly_source = settings[:settings.index("static void store_u8")]
+        cases = r"""
+int main(void) {
+    assert(settings_init() == ESP_OK);
+    assert(settings_get()->panel == 1 && settings_get()->vrot == 1);
+    assert(panel == 1 && vrot == 1);
+    open_error = ESP_ERR_NVS_NOT_FOUND;
+    assert(settings_init() == ESP_OK && settings_get()->panel == 0);
+    open_error = -1;
+    assert(settings_init() == -1);
+    open_error = 0; read_error = -2; bad_key = "panel";
+    assert(settings_init() == -2 && closes == 1);
+    bad_key = "vrot";
+    assert(settings_init() == -2 && closes == 2);
+    bad_key = NULL; panel = 0;
+    assert(settings_init() == ESP_OK && settings_get()->panel == 0);
+    assert(panel == 0 && vrot == 1);
+}
+"""
+        self.compile_run('#include <assert.h>\n#include <string.h>\n' +
+                         readonly_source + cases, flags=("-DMOINK_HW=1",))
+
+
+if __name__ == "__main__":
+    unittest.main()

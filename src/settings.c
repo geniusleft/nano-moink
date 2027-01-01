@@ -50,10 +50,17 @@ static moink_settings_t s_cfg;
 static nvs_handle_t s_nvs;
 static bool s_ok = false;
 
-static void read_u8(const char *key, uint8_t *out)
+static esp_err_t read_u8(const char *key, uint8_t *out)
 {
     uint8_t v;
-    if (s_ok && nvs_get_u8(s_nvs, key, &v) == ESP_OK) *out = v;
+    if (!s_ok) return ESP_OK;
+    esp_err_t err = nvs_get_u8(s_nvs, key, &v);
+    if (err == ESP_OK) *out = v;
+    else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "read %s failed: %s", key, esp_err_to_name(err));
+        return err;
+    }
+    return ESP_OK;
 }
 
 static void read_u32(const char *key, uint32_t *out)
@@ -73,19 +80,29 @@ static void read_str(const char *key, char *out, size_t n)
     nvs_get_str(s_nvs, key, out, &need);
 }
 
-void settings_init(void)
+esp_err_t settings_init(void)
 {
     s_cfg = DEFAULTS;
 
     /* 命名空间小、字段少，逐键读取；读不到就落在默认值上。 */
-    s_ok = (nvs_open(NVS_NS, NVS_READWRITE, &s_nvs) == ESP_OK);
+    /* P01只继承设置：不存在命名空间时使用默认值，不创建或迁移NVS。
+       旧setter保留源码，但本轮启动不注册其入口。 */
+    esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &s_nvs);
+    s_ok = (err == ESP_OK);
     if (!s_ok) {
-        ESP_LOGW(TAG, "nvs_open failed, using defaults");
-        return;
+        if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        return err;
     }
 
-    read_u8("panel",   &s_cfg.panel);
-    read_u8("vrot",    &s_cfg.vrot);
+    /* 首图依赖的设置读取出错不能假装A0/正向读取成功；缺键仍沿用默认值。 */
+    err = read_u8("panel", &s_cfg.panel);
+    if (err == ESP_OK) err = read_u8("vrot", &s_cfg.vrot);
+    if (err != ESP_OK) {
+        nvs_close(s_nvs);
+        s_ok = false;
+        return err;
+    }
     read_u8("wifi_pwr", &s_cfg.wifi_pwr);
     read_u32("sleep_s", &s_cfg.sleep_s);
     read_u32("wake_s",  &s_cfg.wake_s);
@@ -118,24 +135,6 @@ void settings_init(void)
     read_str("r_url",  s_cfg.remote_url,  SETT_URL_MAX);
     read_str("r_user", s_cfg.remote_user, SETT_USER_MAX);
     read_str("r_pass", s_cfg.remote_pass, SETT_RPASS_MAX);
-
-    /* ★ R1.4.0-3：默认值改为「关机 + 3 分钟」。老设备 NVS 里存的是旧默认
-       （休眠 + 5 分钟），这里只在首次升级到本版时改一次；之后用户在页面上的
-       选择照常生效（def2 = 已迁移标记，不会被再次覆盖）。 */
-    uint8_t def2 = 0;
-    read_u8("def2", &def2);
-    if (!def2) {
-        s_cfg.sleep_s        = SETT_SLEEP_3MIN;
-        s_cfg.timeout_action = MOINK_HAS_SELF_LOCK ? SETT_ACTION_OFF : SETT_ACTION_SLEEP;
-        if (s_ok) {
-            nvs_set_u32(s_nvs, "sleep_s", (uint32_t)s_cfg.sleep_s);
-            nvs_set_u8(s_nvs, "to_act", s_cfg.timeout_action);
-            nvs_set_u8(s_nvs, "def2", 1);
-            nvs_commit(s_nvs);
-        }
-        ESP_LOGW(TAG, "defaults migrated: timeout=180s, action=%s",
-                 s_cfg.timeout_action == SETT_ACTION_OFF ? "off" : "sleep");
-    }
 
     /* R1.2.0：旧值不再做兼容归一；越界一律回落到默认档。 */
     if (s_cfg.panel >= EPD_PANEL_COUNT) s_cfg.panel = DEFAULTS.panel;
@@ -188,6 +187,7 @@ void settings_init(void)
     ESP_LOGI(TAG, "remote mode=%u url='%s' slot=%d",
              s_cfg.remote_url[0] ? s_cfg.remote_url : "(none)",
              s_cfg.remote_slot == 0xFF ? -1 : (int)s_cfg.remote_slot);
+    return ESP_OK;
 }
 
 const moink_settings_t *settings_get(void) { return &s_cfg; }

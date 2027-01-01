@@ -87,16 +87,18 @@ int fb_render_frame(fb_strip_fn fn)
 
     /* ---- 第一遍：只算 CRC（帧头要写在正文前面，正文还没生成） ---- */
     uint16_t crc = 0xFFFF;
-    for (int32_t y0 = 0; y0 < FB_H; y0 += STRIP_ROWS) {
-        int32_t rows = FB_H - y0;
-        if (rows > STRIP_ROWS) rows = STRIP_ROWS;
+    /* CRC必须按实际payload顺序计算；原生行正序会与第二遍的倒序落帧不一致。 */
+    for (int32_t y_end = FB_H; y_end > 0; ) {
+        int32_t y0 = y_end - STRIP_ROWS;
+        if (y0 < 0) y0 = 0;
         s_y0 = y0;
-        s_rows = rows;
-        fn(y0, rows);
-        for (int32_t y = y0; y < y0 + rows; y++) {
+        s_rows = y_end - y0;
+        fn(y0, s_rows);
+        for (int32_t y = y_end - 1; y >= y0; y--) {
             const uint8_t *r = packed_row(y);
             for (int i = 0; i < FB_RB; i++) crc = crc16_byte(crc, r[i]);
         }
+        y_end = y0;
     }
 
     if (frame_blob_begin((size_t)FRAME_HDR_LEN + FB_BYTES) != 0) {

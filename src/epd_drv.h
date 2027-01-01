@@ -104,6 +104,7 @@ void epd_set_vrot(bool on);
 /*
  * 完整显示周期，最多尝试 3 次：
  * reset -> PSR/TRES/上电 -> 写 2bpp 帧 -> 刷新 -> 断电。
+ * 断电命令或关电BUSY失败立即返回，不重跑已完成的刷新。
  * `frame` 必须为 epd_profile()->buf_len 字节。成功返回 0。
  */
 
@@ -162,8 +163,8 @@ int epd_partial_selftest(int invert);
  * 真机发现输出方向不对时用它试 4 个值，确定后页面照抄同一角度。 */
 void epd_partial_set_rot(int rot);
 
-/* 发送面板深睡命令（0x07 0xA5）。用完可安全调用。 */
-void epd_panel_deep_sleep(void);
+/* 发送面板休眠命令（0x07 0xA5）。成功返回0；失败返回非0，不得因此补刷。 */
+int epd_panel_deep_sleep(void);
 
 /* R30H（PLL）固定用原厂动态帧率档 0x08：低 3 位 = 帧率档位，
    bit3 = 动态帧率使能。空闲自动降频最省电；A0 初始化序列不发 0x30，

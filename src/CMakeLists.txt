@@ -4,7 +4,7 @@ set(MOINK_SRCS
     "main.c" "epd_drv.c" "settings.c" "netif_ap.c"
     "frame.c" "power.c" "store.c" "net_fetch.c"
     "rotation.c" "font_bitmap.c" "manual_canvas.c" "fb.c" "ui.c"
-    "netdata.c" "screen.c" "status_led.c")
+    "netdata.c" "screen.c" "status_led.c" "boot_card.c")
 
 idf_component_register(
     SRCS ${MOINK_SRCS}
