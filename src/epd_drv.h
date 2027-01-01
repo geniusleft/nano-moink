@@ -60,7 +60,8 @@ extern const epd_profile_t EPD_PROFILES[EPD_PANEL_COUNT];
  *   另有一个固件固定的自锁脚 GPIO2（MOS 一键开机），不在此表中。
  */
 
-/* 初始化 SPI 总线 + GPIO（引脚取自 settings_pins()）。成功返回 0。 */
+/* 初始化 SPI 总线 + GPIO（引脚取自 settings_pins()）。失败返回非0，不abort；
+   添加设备失败释放本次创建的总线，调用方不得继续显示。 */
 int epd_init(void);
 
 /* 选择活动屏画像。成功返回 0。 */

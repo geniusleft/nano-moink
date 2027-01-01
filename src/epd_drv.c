@@ -697,10 +697,18 @@ int epd_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&out));
-    gpio_set_level(s_pin_rst, 1);
-    gpio_set_level(s_pin_cs, 1);
-    gpio_set_level(s_pin_dc, 0);
+    esp_err_t err = gpio_config(&out);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD output GPIO config failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+    err = gpio_set_level(s_pin_rst, 1);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 1);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_dc, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD initial GPIO levels failed: %s", esp_err_to_name(err));
+        return -1;
+    }
 
     gpio_config_t in = {
         .pin_bit_mask = (1ULL << s_pin_busy),
@@ -709,7 +717,11 @@ int epd_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&in));
+    err = gpio_config(&in);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD BUSY GPIO config failed: %s", esp_err_to_name(err));
+        return -1;
+    }
 
     spi_bus_config_t bus = {
         .mosi_io_num = s_pin_mosi,
@@ -719,7 +731,7 @@ int epd_init(void)
         .quadhd_io_num = -1,
         .max_transfer_sz = 4096,
     };
-    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+    err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_initialize: %s", esp_err_to_name(err));
         return -1;
@@ -734,6 +746,10 @@ int epd_init(void)
     err = spi_bus_add_device(SPI2_HOST, &dev, &s_spi);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_add_device: %s", esp_err_to_name(err));
+        /* 仅释放本次成功创建的总线；初始化失败可能是已有所有者，不能误释放。 */
+        esp_err_t cleanup_err = spi_bus_free(SPI2_HOST);
+        if (cleanup_err != ESP_OK)
+            ESP_LOGE(TAG, "spi_bus_free after add failure: %s", esp_err_to_name(cleanup_err));
         return -1;
     }
 

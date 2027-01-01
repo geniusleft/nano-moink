@@ -406,6 +406,7 @@ typedef struct { int clock_speed_hz, mode, spics_io_num, queue_size; } spi_devic
 int spi_device_polling_transmit(spi_device_handle_t handle, spi_transaction_t *transaction);
 int spi_bus_initialize(int host, const spi_bus_config_t *config, int dma);
 int spi_bus_add_device(int host, const spi_device_interface_config_t *config, spi_device_handle_t *handle);
+int spi_bus_free(int host);
 """)
         (self.work / "esp_timer.h").write_text(
             "#include <stdint.h>\nint64_t esp_timer_get_time(void);\n")
@@ -423,6 +424,8 @@ int spi_bus_add_device(int host, const spi_device_interface_config_t *config, sp
 static int dc, cs = 1, current_cmd = -1, busy_reads, fail_cmd = -1, fail_data;
 static int fail_at, cmd_counts[256], injected, busy_cmd = -2, no_edge;
 static int row_fail, rows, reset_count;
+static int gpio_configs, gpio_fail_at, level_sets, level_fail_at;
+static int bus_error, device_error, free_error, bus_calls, device_calls, free_calls;
 static int64_t clock_us;
 static uint8_t blob[106000];
 static uint16_t s_fw, s_fh;
@@ -433,8 +436,11 @@ const pin_cfg_t *settings_pins(void) {
     static const pin_cfg_t pins = {{0, 5, 4, 6, 7, 1, 3, 10}};
     return &pins;
 }
-int gpio_config(const gpio_config_t *config) { (void)config; return 0; }
+int gpio_config(const gpio_config_t *config) {
+    (void)config; return ++gpio_configs == gpio_fail_at ? -1 : 0;
+}
 int gpio_set_level(int pin, int level) {
+    if (++level_sets == level_fail_at) return -1;
     if (pin == 1) dc = level;
     if (pin == 7) cs = level;
     if (pin == 3 && level == 0) {
@@ -452,11 +458,14 @@ void vTaskDelay(unsigned ticks) { clock_us += (int64_t)ticks * 1000; }
 void esp_rom_delay_us(unsigned us) { clock_us += us; }
 int64_t esp_timer_get_time(void) { clock_us += 1000; return clock_us; }
 int spi_bus_initialize(int host, const spi_bus_config_t *config, int dma) {
-    (void)host; (void)config; (void)dma; return 0;
+    (void)host; (void)config; (void)dma; bus_calls++; return bus_error;
 }
 int spi_bus_add_device(int host, const spi_device_interface_config_t *config, spi_device_handle_t *handle) {
-    (void)host; (void)config; *handle = 1; return 0;
+    (void)host; (void)config; device_calls++;
+    if (device_error) return device_error;
+    *handle = 1; return 0;
 }
+int spi_bus_free(int host) { assert(host == SPI2_HOST); free_calls++; return free_error; }
 int spi_device_polling_transmit(spi_device_handle_t handle, spi_transaction_t *t) {
     (void)handle;
     assert(cs == 0);
@@ -486,6 +495,8 @@ static void reset_test(void) {
     fail_data = 0; fail_at = 1; busy_cmd = -2; no_edge = 0;
     injected = busy_reads = rows = row_fail = reset_count = 0;
     clock_us = 0; unmaps = releases = frame_maps = 0;
+    gpio_configs = gpio_fail_at = level_sets = level_fail_at = 0;
+    bus_error = device_error = free_error = bus_calls = device_calls = free_calls = 0;
 }
 """
         cases = r"""
@@ -494,7 +505,27 @@ static void assert_frame_failure(void) {
     assert(unmaps == 1 && releases == 1 && frame_maps == 1 && cs == 1);
 }
 int main(void) {
+    for (int failure = 1; failure <= 2; failure++) {
+        reset_test(); gpio_fail_at = failure;
+        assert(epd_init() != 0 && gpio_configs == failure);
+        assert(bus_calls == 0 && device_calls == 0 && free_calls == 0);
+    }
+    for (int failure = 1; failure <= 3; failure++) {
+        reset_test(); level_fail_at = failure;
+        assert(epd_init() != 0 && level_sets == failure && gpio_configs == 1);
+        assert(bus_calls == 0 && device_calls == 0 && free_calls == 0);
+    }
+    reset_test(); bus_error = -1;
+    assert(epd_init() != 0 && bus_calls == 1 && device_calls == 0 && free_calls == 0);
+    for (int cleanup_failure = 0; cleanup_failure <= 1; cleanup_failure++) {
+        reset_test(); device_error = -1; free_error = -cleanup_failure;
+        assert(epd_init() != 0 && bus_calls == 1 && device_calls == 1 && free_calls == 1);
+    }
+    reset_test();
     assert(epd_init() == 0);
+    assert(gpio_configs == 2 && level_sets == 3 && bus_calls == 1);
+    assert(device_calls == 1 && free_calls == 0);
+    puts("real EPD init: 8 GPIO/SPI failure cases + success PASS");
     int cases = 0;
     for (int panel = 0; panel <= 1; panel++) {
         assert(epd_set_panel(panel) == 0);
