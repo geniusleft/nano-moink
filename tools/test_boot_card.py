@@ -1000,6 +1000,7 @@ static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_fa
 #define STORE_MAGIC0 0xA5
 #define STORE_MAGIC1 0x5A
 #define STORE_SLOT_SZ 131072u
+#define STORE_SLOT_MAX 8u
 #define ESP_PARTITION_MMAP_DATA 0
 typedef struct { unsigned size; } esp_partition_t;
 typedef unsigned esp_partition_mmap_handle_t;
@@ -1008,7 +1009,7 @@ static const char *TAG = "frame";
 static void *s_fb_mutex = &partition;
 static uint16_t s_fw, s_fh;
 static uint8_t header[16] = {0xA5, 0x5A, 1, 1, 3, 0, 2, 40, 0, 1, 158, 0};
-static int errors, takes, gives, maps, unmaps, displays, sleeps, held;
+static int errors, takes, gives, maps, unmaps, displays, sleeps, held, reads, physical_slot = 5;
 static int lock_error, missing, read_error, map_error, driver_error, sleep_error;
 #define ESP_LOGE(tag, ...) ((void)(tag), errors++)
 static int xSemaphoreTake(void *lock, int timeout) {
@@ -1017,9 +1018,10 @@ static int xSemaphoreTake(void *lock, int timeout) {
 }
 static void xSemaphoreGive(void *lock) { assert(lock == &partition && held); held = 0; gives++; }
 static const esp_partition_t *store_part(void) { return missing ? NULL : &partition; }
-static int store_slot_phys(int slot) { assert(slot == 1); return 5; }
+static int store_slot_phys(int slot) { assert(slot == 1); return physical_slot; }
 static int esp_partition_read(const esp_partition_t *p, uint32_t off, void *out, size_t n) {
     assert(held && p == &partition && off == 5 * STORE_SLOT_SZ && n == 16);
+    reads++;
     if (read_error) return -1; __builtin_memcpy(out, header, n); return 0;
 }
 static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
@@ -1044,6 +1046,7 @@ static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_er
         cases = r"""
 static void reset(void) {
     errors = takes = gives = maps = unmaps = displays = sleeps = held = 0;
+    reads = 0; physical_slot = 5; partition.size = 8 * STORE_SLOT_SZ;
     lock_error = missing = read_error = map_error = driver_error = sleep_error = 0;
 }
 int main(void) {
@@ -1067,6 +1070,25 @@ int main(void) {
     assert(unmaps == 1 && gives == 1 && !errors);
     reset();
     assert(frame_display_slot(1) == 0 && displays == 1 && sleeps == 1 && gives == 1);
+    const int bad_physical[] = {-1, 8, 2147483647};
+    for (unsigned i = 0; i < sizeof(bad_physical) / sizeof(bad_physical[0]); i++) {
+        reset(); physical_slot = bad_physical[i];
+        assert(frame_display_rotate_slot(1) != 0 && errors == 1 && gives == 1);
+        assert(!held && !reads && !maps && !displays && !sleeps);
+    }
+    const unsigned short_partitions[] = {0, 5 * STORE_SLOT_SZ, 6 * STORE_SLOT_SZ - 1};
+    for (unsigned i = 0; i < sizeof(short_partitions) / sizeof(short_partitions[0]); i++) {
+        reset(); partition.size = short_partitions[i];
+        assert(frame_display_rotate_slot(1) != 0 && errors == 1 && gives == 1);
+        assert(!held && !reads && !maps && !displays && !sleeps);
+    }
+    reset(); partition.size = 6 * STORE_SLOT_SZ;
+    assert(frame_display_rotate_slot(1) == 0 && reads == 1 && maps == 1 && displays == 1);
+    assert(unmaps == 1 && gives == 1 && sleeps == 1 && !held && !errors);
+    reset(); partition.size = 6 * STORE_SLOT_SZ - 1;
+    assert(frame_display_boot_slot(1, &started) == 0 && started && displays == 1);
+    reset(); partition.size = 6 * STORE_SLOT_SZ - 1;
+    assert(frame_display_slot(1) == 0 && displays == 1);
     puts("real stored display: prepare/display phase, single map release and panel sleep PASS");
 }
 """

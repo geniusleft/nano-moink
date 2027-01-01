@@ -582,6 +582,14 @@ static int frame_display_slot_common(int slot, bool *started, bool single_attemp
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
+    /* P03映射整槽：先按实际容量限制物理槽，再乘偏移，避免越界/溢出后才交SDK。
+       仅限单次轮播入口；P01/P02既有入口与已批准首图行为不变。 */
+    if (single_attempt && ((uint32_t)phys >= STORE_SLOT_MAX ||
+                           (uint32_t)phys >= sp->size / STORE_SLOT_SZ)) {
+        ESP_LOGE(TAG, "rotate slot %d physical source outside partition", slot);
+        xSemaphoreGive(s_fb_mutex);
+        return -1;
+    }
     uint32_t off = (uint32_t)phys * STORE_SLOT_SZ;
 
     uint8_t hdr[16];

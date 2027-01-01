@@ -67,7 +67,8 @@ int frame_partial_set_rot(int rot);
 /* R1.3.0 轮播：读 store 槽 slot（头+载荷）-> 校验几何 -> 整屏显示。
    与传图/残影清理共用帧锁。成功返回 0，空/坏槽或几何不符返回非 0。 */
 int frame_display_slot(int slot);
-/* P03已完整校验原CRC的只读候选；单次驱动尝试，失败不补刷。 */
+/* P03已完整校验原CRC的只读候选；读头/映射前检查完整物理槽范围。
+   单次驱动尝试，失败不补刷。 */
 int frame_display_rotate_slot(int slot);
 
 /* P02首图沿用整帧显示；started仅在调用屏驱动前置true。
