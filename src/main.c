@@ -1437,7 +1437,7 @@ void app_main(void)
     }
     epd_set_vrot(settings_get()->vrot != 0);
 
-    frame_init();
+    if (frame_init() != 0) return;
     /* 不启动screen/weather、STA或button/frame/display消费者，避免旧NVS设置
        与按键事件覆盖首图。共享源码暂留；app_main返回后FreeRTOS继续常驻。 */
     if (boot_card_show() != 0) return;

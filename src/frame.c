@@ -187,15 +187,30 @@ int frame_blob_commit_display(uint16_t w, uint16_t h)
 
 /* ---------------- 生命周期 ---------------- */
 
-void frame_init(void)
+int frame_init(void)
 {
     frame_prealloc();          /* 正常情况下 app_main 已先调过，这里兜底 */
-    s_fb_mutex = xSemaphoreCreateMutex();
-    s_frame_ready = xSemaphoreCreateBinary();
+    if (!s_scr) return -1;
+
+    SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+    if (!mutex) {
+        ESP_LOGE(TAG, "frame mutex create failed");
+        return -1;
+    }
+    SemaphoreHandle_t ready = xSemaphoreCreateBinary();
+    if (!ready) {
+        ESP_LOGE(TAG, "frame ready semaphore create failed");
+        vSemaphoreDelete(mutex);
+        return -1;
+    }
+    /* 全部就绪才发布句柄；部分分配失败不留下可被误用的半初始化状态。 */
+    s_fb_mutex = mutex;
+    s_frame_ready = ready;
     s_fw = epd_profile()->w;
     s_fh = epd_profile()->h;
     ESP_LOGI(TAG, "frame sink ready (profile %ux%u)",
              (unsigned)s_fw, (unsigned)s_fh);
+    return 0;
 }
 
 void frame_wait(void)

@@ -122,7 +122,7 @@ typedef int epd_panel_t;
 static const char *TAG = "test";
 static int s_wake_bits, s_wake_src;
 static struct { int panel, vrot, wake_s, wake_show, net_on, auto_on; } cfg;
-static int nvs_error, settings_error, epd_error, panel_error, card_error;
+static int nvs_error, settings_error, epd_error, panel_error, frame_error, card_error;
 static int card_calls, frame_calls, warns, errors, lock_calls, monitor_calls;
 static int selected_panel, selected_vrot, wake_bits;
 #define ESP_LOGE(tag, ...) ((void)(tag), errors++)
@@ -144,13 +144,13 @@ static int epd_init(void) { return epd_error; }
 #define settings_get() (&cfg)
 static int epd_set_panel(int p) { selected_panel = p; return panel_error; }
 static void epd_set_vrot(bool on) { selected_vrot = on; }
-static void frame_init(void) { frame_calls++; }
+static int frame_init(void) { frame_calls++; return frame_error; }
 static int boot_card_show(void) { card_calls++; return card_error; }
 """
 
 STARTUP_CASES = r"""
 static void reset(void) {
-    nvs_error = settings_error = epd_error = panel_error = card_error = 0;
+    nvs_error = settings_error = epd_error = panel_error = frame_error = card_error = 0;
     card_calls = frame_calls = warns = errors = lock_calls = monitor_calls = 0;
 }
 int main(void) {
@@ -176,6 +176,8 @@ int main(void) {
     assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 1 && errors == 1);
     reset(); panel_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+    reset(); frame_error = -1; app_main();
+    assert(card_calls == 0 && frame_calls == 1 && monitor_calls == 1);
     reset(); card_error = -1; app_main();
     assert(card_calls == 1 && frame_calls == 1);
 }
@@ -252,6 +254,75 @@ class BootCardTests(unittest.TestCase):
                         main.index('#include "esp_log.h"'))
         startup = main[main.index("void app_main(void)"):]
         self.compile_run(STARTUP_TEST + startup + STARTUP_CASES)
+
+    def test_actual_frame_init_allocation_failures(self):
+        frame = (SRC / "frame.c").read_text()
+        init = frame[frame.index("int frame_init(void)"):
+                     frame.index("void frame_wait(void)")]
+        mocks = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef void *SemaphoreHandle_t;
+static SemaphoreHandle_t s_fb_mutex, s_frame_ready;
+static const void *s_scr;
+static uint16_t s_fw, s_fh;
+static int missing_scratch, fail_allocation, allocations, deletes, errors, preallocs;
+static const char *TAG = "frame";
+#define ESP_LOGE(tag, ...) ((void)(tag), errors++)
+#define ESP_LOGI(tag, ...) ((void)(tag))
+static int mutex_object, ready_object;
+static void frame_prealloc(void) {
+    preallocs++;
+    if (!missing_scratch) s_scr = &mutex_object;
+    else errors++;
+}
+static SemaphoreHandle_t xSemaphoreCreateMutex(void) {
+    allocations++;
+    return fail_allocation == 1 ? NULL : &mutex_object;
+}
+static SemaphoreHandle_t xSemaphoreCreateBinary(void) {
+    allocations++;
+    return fail_allocation == 2 ? NULL : &ready_object;
+}
+static void vSemaphoreDelete(SemaphoreHandle_t handle) {
+    assert(handle == &mutex_object);
+    assert(s_fb_mutex == NULL && s_frame_ready == NULL);
+    deletes++;
+}
+typedef struct { uint16_t w, h; } test_profile_t;
+static const test_profile_t *epd_profile(void) {
+    static const test_profile_t profile = {768, 552};
+    return &profile;
+}
+"""
+        cases = r"""
+static void reset(void) {
+    s_scr = s_fb_mutex = s_frame_ready = NULL;
+    s_fw = s_fh = 0;
+    missing_scratch = fail_allocation = allocations = deletes = errors = preallocs = 0;
+}
+int main(void) {
+    reset(); missing_scratch = 1;
+    assert(frame_init() != 0 && allocations == 0 && deletes == 0 && errors == 1);
+    assert(s_fb_mutex == NULL && s_frame_ready == NULL && s_fw == 0 && s_fh == 0);
+    for (int failure = 1; failure <= 2; failure++) {
+        reset(); fail_allocation = failure;
+        assert(frame_init() != 0 && allocations == failure && errors == 1);
+        assert(deletes == (failure == 2));
+        assert(s_fb_mutex == NULL && s_frame_ready == NULL && s_fw == 0 && s_fh == 0);
+        /* 测试恢复调用只验证清理；实际app_main失败后直接停，不自动重试。 */
+        fail_allocation = 0;
+        assert(frame_init() == 0 && s_fb_mutex && s_frame_ready);
+        assert(s_fw == 768 && s_fh == 552);
+    }
+    reset();
+    assert(frame_init() == 0 && allocations == 2 && deletes == 0 && errors == 0);
+    assert(s_fb_mutex == &mutex_object && s_frame_ready == &ready_object);
+    assert(s_fw == 768 && s_fh == 552 && preallocs == 1);
+}
+"""
+        self.compile_run(mocks + init + cases)
 
     def test_actual_commit_releases_resources_on_failure(self):
         frame = (SRC / "frame.c").read_text()

@@ -32,8 +32,8 @@
 /* 打开 flash 落点（scratch 分区）。幂等；没有该分区只打日志，不影响其它功能。 */
 void frame_prealloc(void);
 
-/* 创建同步量。 */
-void frame_init(void);
+/* scratch与同步量全部就绪返回0；失败清理部分分配，返回非0，不得继续显示。 */
+int frame_init(void);
 
 /* 阻塞等待一帧就绪（由上传处理器触发）。 */
 void frame_wait(void);
