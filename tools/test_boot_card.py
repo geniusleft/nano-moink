@@ -779,6 +779,12 @@ void xSemaphoreGive(SemaphoreHandle_t lock);
         fixture.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
                                         768, 552, len(payload),
                                         binascii.crc_hqx(payload, 0xFFFF), 0) + payload)
+        alternate_payload = bytes(value ^ 0x55 for value in payload)
+        alternate = self.work / "stored-alternate.bin"
+        alternate.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
+                                          768, 552, len(alternate_payload),
+                                          binascii.crc_hqx(alternate_payload, 0xFFFF), 0)
+                              + alternate_payload)
         code = r"""
 #include <assert.h>
 #include <stdio.h>
@@ -790,7 +796,7 @@ void xSemaphoreGive(SemaphoreHandle_t lock);
 static int errors, warns, absent, open_error, count_error, alive_error;
 static int creates, takes, gives, held, opens, closes, reads, read_fail, mutex_fail, lock_fail;
 static uint8_t count_value, alive_value;
-static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000];
+static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000], alternate[106000];
 static esp_partition_t part;
 static int mutex_object, frame_lock;
 static void *active_lock;
@@ -863,10 +869,13 @@ static void check(store_boot_result_t expected, uint8_t bits) {
     assert(!memcmp(flash, before, sizeof(flash)));
 }
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 3);
     FILE *f = fopen(argv[1], "rb");
     assert(f && fread(fixture, 1, sizeof(fixture), f) == sizeof(fixture));
     assert(fclose(f) == 0);
+    f = fopen(argv[2], "rb");
+    assert(f && fread(alternate, 1, sizeof(alternate), f) == sizeof(alternate));
+    assert(fclose(f) == 0 && memcmp(fixture + 16, alternate + 16, 105984));
     reset(); check(STORE_BOOT_READY, 1); assert(reads == 105 && errors == 0 && warns == 0);
     assert(store_slot_phys(0) == 0 && store_slot_phys(1) == -1);
     for (int repeat = 0; repeat < 3; repeat++) check(STORE_BOOT_READY, 1);
@@ -940,6 +949,7 @@ static uint16_t s_fw, s_fh;
 static int s_cursor, maps, unmaps, displays, sleeps, display_fail, sleep_fail;
 static int s_cron_minute = -1, s_cron_hour = -1;
 static uint64_t s_last_minute;
+static bool distinct_images;
 static const uint8_t *mapped_source;
 static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
     return w == 768 && h == 552 && len == 105984;
@@ -958,7 +968,9 @@ static void esp_partition_munmap(unsigned handle) {
 }
 static int epd_display_2bpp_wh(const uint8_t *p, uint16_t w, uint16_t h) {
     assert(held && p == mapped_source && w == 768 && h == 552);
-    assert(!memcmp(p, fixture + 16, 105984));
+    const uint8_t *expected = distinct_images && p == flash + 7 * STORE_SLOT_SZ + 16
+                              ? alternate + 16 : fixture + 16;
+    assert(!memcmp(p, expected, 105984));
     displays++; return display_fail;
 }
 static int epd_display_2bpp_wh_once(const uint8_t *p, uint16_t w, uint16_t h) {
@@ -1015,12 +1027,44 @@ static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_fa
         assert(gives == takes - (failure == 0) && !memcmp(flash, before, sizeof(flash)));
     }
     puts("P03 actual scan/frame preparation: lock/header/map failures, dedup and recovery PASS");
+    reset(); alive_value = 0xA0; count_value = 2; s_cursor = -1; s_last_minute = 20;
+    maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+    distinct_images = true;
+    memcpy(flash + 7 * STORE_SLOT_SZ, alternate, sizeof(alternate));
+    memcpy(before, flash, sizeof(flash));
+    /* 两张不同原图独立CRC，通过洞映射轮播；整payload断言包括首图白条所在区域。 */
+    for (uint64_t minute = 21; minute <= 24; minute++) {
+        assert(minute_due(minute) && execute_rule() == ESP_OK);
+        assert(s_cursor == (int)((minute - 21) % 2));
+        assert(mapped_source == flash + (s_cursor ? 7 : 5) * STORE_SLOT_SZ + 16);
+        assert(!minute_due(minute) && displays == (int)(minute - 20));
+    }
+    display_fail = -1;
+    assert(minute_due(25) && execute_rule() == ESP_FAIL && s_cursor == 1);
+    assert(displays == 5 && sleeps == 4);
+    display_fail = 0;
+    assert(minute_due(26) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 6 && sleeps == 5 && !memcmp(flash, before, sizeof(flash)));
+
+    /* 模拟下一次扫描前另一张图尾部损坏，不重算CRC；只允许仍有效的原图。 */
+    flash[7 * STORE_SLOT_SZ + 105999] ^= 1;
+    memcpy(before, flash, sizeof(flash));
+    assert(minute_due(27) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 7 && sleeps == 6 && mapped_source == flash + 5 * STORE_SLOT_SZ + 16);
+    assert(!memcmp(flash, before, sizeof(flash)));
+    memcpy(flash + 7 * STORE_SLOT_SZ, alternate, sizeof(alternate));
+    memcpy(before, flash, sizeof(flash));
+    assert(minute_due(28) && execute_rule() == ESP_OK && s_cursor == 1);
+    assert(displays == 8 && sleeps == 7 && mapped_source == flash + 7 * STORE_SLOT_SZ + 16);
+    assert(maps == unmaps && takes == gives && creates == 1 && !held && !active_lock);
+    assert(!memcmp(flash, before, sizeof(flash)));
+    puts("P03 distinct original images: full pixels, minutes/wrap, failure and CRC exclusion PASS");
     puts("actual rotate -> readonly store/CRC/holes -> original frame/panel, cursor and failures PASS");
 """
         code = code.replace('#include "store.c"',
                             '#include "store.c"\n' + display_mocks + display + execute)
         code = code.replace('    puts("real store:', integrated_cases + '    puts("real store:')
-        self.compile_run(code, args=(fixture,))
+        self.compile_run(code, args=(fixture, alternate))
 
     def test_actual_stored_display_failure_phase(self):
         frame = (SRC / "frame.c").read_text()
