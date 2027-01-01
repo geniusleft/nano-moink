@@ -111,6 +111,8 @@ void epd_set_vrot(bool on);
 
 /* 同 epd_display_2bpp()，但显式给出本帧几何（当前只接受 768x552）。 */
 int epd_display_2bpp_wh(const uint8_t *frame, uint16_t w, uint16_t h);
+/* P03专用单次初始化/写图/刷新尝试；任一失败直接返回，不在同次补刷。 */
+int epd_display_2bpp_wh_once(const uint8_t *frame, uint16_t w, uint16_t h);
 
 /*
  * 校验帧几何是否被当前画像接受。

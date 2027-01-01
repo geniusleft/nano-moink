@@ -1,7 +1,7 @@
 /*
  * 墨印 · MoInk — 固件主装配（R 系列，重构版）
  *
- * 职责一句话：通电只读发现壁纸，空库回落内置指导图，保留图片及电源底座。
+ * 职责一句话：通电只读首图，成功后按一条local分钟规则轮播原图，保留电源底座。
  * 启动不联网、不启动旧显示消费者；AP、旧Web、应用OTA已退出。
  *
  * 模块分工：
@@ -51,6 +51,7 @@
 #include "store.h"
 #include "net_fetch.h"
 #include "boot_card.h"
+#include "local_rule.h"
 
 #include "diag.h"           /* 临时诊断（MOINK_DIAG），定位完置 0 */
 
@@ -1467,10 +1468,15 @@ void app_main(void)
         /* 原CRC负责候选有效性；壁纸信息条带合成后由fb生成新CRC，一次提交。 */
         bool started = false;
         int r = boot_wallpaper_show(slot, &started);
-        if (r == 0) return;
+        if (r == 0) {
+            if (local_rule_start(slot) != 0) return;
+            return;
+        }
         ESP_LOGE(TAG, "boot wallpaper %s failed: %d",
                  started ? "display" : "preparation", r);
         if (started) return;
     }
     if (boot_card_show() != 0) return;
+    /* P02首图及面板收尾成功才开放调度；默认图没有实际图库槽，不从NVS cur猜游标。 */
+    if (local_rule_start(-1) != 0) return;
 }

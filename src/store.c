@@ -30,6 +30,7 @@
 #include "store.h"
 
 #include <string.h>
+#include <stdbool.h>
 
 #define LOG_LOCAL_LEVEL ESP_LOG_WARN
 #include "esp_log.h"
@@ -268,7 +269,7 @@ static uint16_t st_crc16(const uint8_t *d, size_t n)
     return st_crc16_update(0xFFFF, d, n);
 }
 
-store_boot_result_t store_boot_discover(uint8_t *valid)
+static store_boot_result_t store_discover(uint8_t *valid, bool rotate)
 {
     if (!valid) {
         ESP_LOGE(TAG, "boot candidate output missing");
@@ -353,7 +354,9 @@ store_boot_result_t store_boot_discover(uint8_t *valid)
                             ((uint32_t)header[10] << 8) | header[11];
         if (header[0] != STORE_MAGIC0 || header[1] != STORE_MAGIC1 ||
             header[2] != 1 || header[3] > 1 ||
-            w != BOOT_FRAME_W || h != BOOT_FRAME_H || len != BOOT_PAYLOAD_LEN ||
+            !((w == BOOT_FRAME_W && h == BOOT_FRAME_H) ||
+              (rotate && w == BOOT_FRAME_H && h == BOOT_FRAME_W)) ||
+            len != BOOT_PAYLOAD_LEN ||
             header[14] != 0 || header[15] != 0) {
             ESP_LOGW(TAG, "boot slot %lu invalid frame header", (unsigned long)phys);
             continue;
@@ -383,6 +386,17 @@ store_boot_result_t store_boot_discover(uint8_t *valid)
 done:
     xSemaphoreGive(s_lock);
     return result;
+}
+
+store_boot_result_t store_boot_discover(uint8_t *valid)
+{
+    return store_discover(valid, false);
+}
+
+store_boot_result_t store_rotate_discover(uint8_t *valid)
+{
+    /* 仅P03接受竖向原帧；首图格式门及完整原CRC策略保持。 */
+    return store_discover(valid, true);
 }
 
 /* 写载荷。from_flash=1 时源在 flash 映射区：spi_flash_write 会关 cache，

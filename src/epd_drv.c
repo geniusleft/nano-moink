@@ -784,11 +784,11 @@ int epd_init(void)
  * 无部分刷新路径。本屏两半隔行，逻辑行区间会散到零散的面板行上，
  * 控制器最终还是整块玻璃刷新；每次整 RAM 写入也保证玻璃内容正好等于所持帧。
  */
-static int epd_cycle(const uint8_t *frame)
+static int epd_cycle(const uint8_t *frame, int attempts)
 {
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < attempts; attempt++) {
         int64_t t0;
-        ESP_LOGI(TAG, "display attempt %d/3 (BUSY=%d)", attempt + 1,
+        ESP_LOGI(TAG, "display attempt %d/%d (BUSY=%d)", attempt + 1, attempts,
                  gpio_get_level(s_pin_busy));
         if (epd_panel_init() != 0) continue;
 
@@ -805,7 +805,7 @@ static int epd_cycle(const uint8_t *frame)
         /* 波形已完成：收尾失败只向上返回，不进入下一次attempt重刷首图。 */
         return epd_power_off();
     }
-    ESP_LOGE(TAG, "display failed after 3 attempts");
+    ESP_LOGE(TAG, "display failed after %d attempts", attempts);
     return -1;
 }
 
@@ -814,7 +814,15 @@ int epd_display_2bpp_wh(const uint8_t *frame, uint16_t w, uint16_t h)
     prepare_geom(w, h);
     ESP_LOGI(TAG, "display %ux%u -> panel %dx%d",
              (unsigned)w, (unsigned)h, s_out_w, s_out_h);
-    return epd_cycle(frame);
+    return epd_cycle(frame, 3);
+}
+
+int epd_display_2bpp_wh_once(const uint8_t *frame, uint16_t w, uint16_t h)
+{
+    prepare_geom(w, h);
+    /* P03每个匹配分钟只有一次驱动尝试；首次失败不得在本次任务内补写/补刷新。
+       P01/P02继续使用原入口及三次attempt，成功波形和收尾路径共享且不变。 */
+    return epd_cycle(frame, 1);
 }
 
 

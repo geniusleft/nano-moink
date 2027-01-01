@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P01/P02 host checks: rendering, startup gates and read-only stored candidates."""
+"""P01/P02/P03 host checks: rendering, startup gates, candidates and minute worker."""
 import binascii
 import os
 from pathlib import Path
@@ -243,6 +243,7 @@ static int s_wake_bits, s_wake_src;
 static struct { int panel, vrot, wake_s, wake_show, net_on, auto_on; } cfg;
 static int nvs_error, settings_error, power_error, epd_error, panel_error, frame_error, card_error;
 static int card_calls, frame_calls, warns, errors, lock_calls, monitor_calls;
+static int rule_calls, rule_error;
 static int selected_panel, selected_vrot, wake_bits;
 typedef enum { STORE_BOOT_ERROR = -1, STORE_BOOT_READY = 0, STORE_BOOT_EMPTY = 1 } store_boot_result_t;
 #define STORE_SLOT_MAX 8u
@@ -278,12 +279,21 @@ static uint32_t esp_random(void) { random_calls++; return random_value; }
 static int boot_wallpaper_show(int slot, bool *started) {
     stored_calls++; stored_slot = slot; *started = display_started; return stored_error;
 }
+static int local_rule_start(int displayed_slot) {
+    assert(card_calls + stored_calls > 0 && card_error == 0);
+    assert(stored_error == 0 || card_calls == 1);
+    assert(displayed_slot == (card_calls ? -1 : stored_slot));
+    rule_calls++;
+    if (rule_error) errors++;
+    return rule_error;
+}
 """
 
 STARTUP_CASES = r"""
 static void reset(void) {
     nvs_error = settings_error = power_error = epd_error = panel_error = frame_error = card_error = 0;
     card_calls = frame_calls = warns = errors = lock_calls = monitor_calls = 0;
+    rule_calls = rule_error = 0;
     discovery_result = STORE_BOOT_EMPTY;
     valid_bits = 0; random_value = 0;
     discovery_calls = random_calls = stored_calls = stored_error = display_started = 0;
@@ -296,43 +306,65 @@ int main(void) {
         assert(card_calls == 1 && frame_calls == 1 && lock_calls == 1);
         assert(monitor_calls == 1 && selected_panel == 1 && selected_vrot == 1);
         assert(warns == 0 && errors == 0);
+        assert(rule_calls == 1);
     }
     cfg.panel = 0;
     reset(); app_main();
     assert(warns == 1 && card_calls == 1 && selected_panel == 0 && cfg.panel == 0);
+    assert(rule_calls == 1);
     cfg.panel = 1;
     for (int e = 1; e <= 3; e++) {
         reset(); nvs_error = e; app_main();
-        assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+        assert(card_calls == 0 && frame_calls == 0 && errors == 1 && rule_calls == 0);
     }
     reset(); settings_error = -1; app_main();
-    assert(card_calls == 0 && frame_calls == 0);
+    assert(card_calls == 0 && frame_calls == 0 && rule_calls == 0);
     reset(); power_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 0 && lock_calls == 1);
+    assert(rule_calls == 0);
     reset(); epd_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 1 && errors == 1);
+    assert(rule_calls == 0);
     reset(); panel_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+    assert(rule_calls == 0);
     reset(); frame_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 1 && monitor_calls == 1);
+    assert(rule_calls == 0);
     reset(); card_error = -1; app_main();
     assert(card_calls == 1 && frame_calls == 1);
+    assert(rule_calls == 0);
     for (unsigned pick = 0; pick < 6; pick++) {
         reset(); discovery_result = STORE_BOOT_READY; valid_bits = 0x85; random_value = pick;
         app_main();
         const int slots[] = {0, 2, 7};
         assert(stored_slot == slots[pick % 3] && stored_calls == 1 && card_calls == 0);
         assert(discovery_calls == 1 && random_calls == 1 && errors == 0);
+        assert(rule_calls == 1);
     }
     reset(); discovery_result = STORE_BOOT_READY; valid_bits = 0x80; random_value = UINT32_MAX;
     app_main(); assert(stored_slot == 7 && stored_calls == 1 && card_calls == 0);
+    assert(rule_calls == 1);
     reset(); discovery_result = STORE_BOOT_ERROR; valid_bits = 1;
     app_main();
     assert(errors == 1 && card_calls == 1 && stored_calls == 0 && random_calls == 0);
+    assert(rule_calls == 1);
     reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1; stored_error = -1;
     app_main(); assert(errors == 1 && card_calls == 1 && stored_calls == 1);
+    assert(rule_calls == 1);
     reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1; stored_error = -1; display_started = 1;
     app_main(); assert(errors == 1 && card_calls == 0 && stored_calls == 1);
+    assert(rule_calls == 0);
+    reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1;
+    stored_error = card_error = -1; app_main();
+    assert(rule_calls == 0 && stored_calls == 1 && card_calls == 1);
+    reset(); discovery_result = STORE_BOOT_ERROR; card_error = -1; app_main();
+    assert(rule_calls == 0 && stored_calls == 0 && card_calls == 1);
+    reset(); rule_error = -1; app_main();
+    assert(rule_calls == 1 && errors == 1 && card_calls == 1);
+    reset(); rule_error = -1; discovery_result = STORE_BOOT_READY; valid_bits = 1;
+    app_main();
+    assert(rule_calls == 1 && errors == 1 && stored_calls == 1 && card_calls == 0);
 }
 """
 
@@ -455,6 +487,249 @@ void esp_partition_munmap(esp_partition_mmap_handle_t handle);
         startup = main[main.index("void app_main(void)"):]
         self.compile_run(STARTUP_TEST + startup + STARTUP_CASES)
 
+    def test_actual_local_rule_cron_worker_and_creation_failures(self):
+        (self.work / "esp_err.h").write_text(
+            ERR_HEADER + "\n#define ESP_FAIL -1\n#define ESP_ERR_NOT_FOUND 2\n")
+        (self.work / "esp_partition.h").write_text("""
+#pragma once
+#include <stdint.h>
+typedef struct { uint32_t size; } esp_partition_t;
+""")
+        (self.work / "esp_log.h").write_text(
+            "#define ESP_LOG_WARN 2\n"
+            "#define ESP_LOGE(tag, ...) ((void)(tag), record_error(__VA_ARGS__))\n")
+        (self.work / "esp_timer.h").write_text("""
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_err.h"
+typedef void *esp_timer_handle_t;
+typedef struct {
+    void (*callback)(void *);
+    void *arg;
+    int dispatch_method;
+    const char *name;
+    bool skip_unhandled_events;
+} esp_timer_create_args_t;
+#define ESP_TIMER_TASK 0
+int64_t esp_timer_get_time(void);
+int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out);
+int esp_timer_start_periodic(esp_timer_handle_t timer, int64_t us);
+int esp_timer_delete(esp_timer_handle_t timer);
+""")
+        (self.work / "freertos").mkdir()
+        (self.work / "freertos/FreeRTOS.h").write_text("""
+#pragma once
+#include <stdint.h>
+#define pdTRUE 1
+#define pdPASS 1
+#define portMAX_DELAY UINT32_MAX
+""")
+        (self.work / "freertos/task.h").write_text("""
+#pragma once
+#include <stdint.h>
+typedef void *TaskHandle_t;
+typedef enum { eSetBits } eNotifyAction;
+int xTaskCreate(void (*entry)(void *), const char *name, unsigned stack,
+                void *arg, unsigned priority, TaskHandle_t *out);
+void vTaskDelete(TaskHandle_t task);
+int xTaskNotify(TaskHandle_t task, uint32_t value, eNotifyAction action);
+uint32_t ulTaskNotifyTake(int clear, uint32_t ticks);
+""")
+        self.compile_run(r"""
+#include <assert.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+static void record_error(const char *fmt, ...);
+#define MOINK_FRAME_H
+int frame_display_rotate_slot(int slot);
+#include "local_rule.c"
+
+static int errors, tasks, timers, starts, task_deletes, timer_deletes;
+static int task_fail, timer_fail, start_fail, delete_fail, task_object, timer_object;
+static uint32_t notification;
+static void (*entry)(void *);
+static esp_timer_create_args_t timer_args;
+static int64_t clock_us;
+static int waits, attempts;
+static int discoveries, display_result;
+static bool recover_after_busy;
+static uint8_t candidate_bits = 0x85;
+static store_boot_result_t discovery_result = STORE_BOOT_READY;
+static int displayed[8];
+static uint64_t attempted[4];
+static jmp_buf finished;
+
+int64_t esp_timer_get_time(void) { return clock_us; }
+int xTaskCreate(void (*fn)(void *), const char *name, unsigned stack,
+                void *arg, unsigned priority, TaskHandle_t *out) {
+    tasks++; assert(!strcmp(name, "local_rule") && stack == 3072 && !arg && priority == 5);
+    if (task_fail) return 0;
+    entry = fn; *out = &task_object; return pdPASS;
+}
+void vTaskDelete(TaskHandle_t task) {
+    assert(task == &task_object); task_deletes++;
+}
+int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {
+    timers++; assert(args->dispatch_method == ESP_TIMER_TASK && args->skip_unhandled_events);
+    assert(args->arg == &task_object);
+    if (timer_fail) return -1;
+    timer_args = *args; *out = &timer_object; return ESP_OK;
+}
+int esp_timer_start_periodic(esp_timer_handle_t timer, int64_t us) {
+    starts++; assert(timer == &timer_object && us == 1000000);
+    return start_fail ? -1 : ESP_OK;
+}
+int esp_timer_delete(esp_timer_handle_t timer) {
+    timer_deletes++; assert(timer == &timer_object); return delete_fail ? -1 : ESP_OK;
+}
+int xTaskNotify(TaskHandle_t task, uint32_t value, eNotifyAction action) {
+    assert(task == &task_object && value == 1 && action == eSetBits);
+    notification |= value; return pdPASS;
+}
+static void notify_many(void) {
+    const int before = attempts;
+    for (int i = 0; i < 100; i++) timer_args.callback(timer_args.arg);
+    assert(notification == 1 && attempts == before);
+}
+uint32_t ulTaskNotifyTake(int clear, uint32_t ticks) {
+    assert(clear == pdTRUE && ticks == portMAX_DELAY);
+    const int64_t times[] = {
+        7 * MINUTE_US + 59 * NOTIFY_US, 8 * MINUTE_US, -1,
+        11 * MINUTE_US + 20 * NOTIFY_US, 12 * MINUTE_US, 12 * MINUTE_US + NOTIFY_US
+    };
+    if (waits == (int)(sizeof(times) / sizeof(times[0]))) longjmp(finished, 1);
+    const int64_t now = times[waits++];
+    if (now >= 0) { clock_us = now; notify_many(); }
+    else if (!notification) {
+        clock_us = 11 * MINUTE_US + 10 * NOTIFY_US; notify_many();
+    }
+    if (waits == 3 && recover_after_busy) display_result = 0;
+    assert(notification == 1); notification = 0; return 1;
+}
+store_boot_result_t store_rotate_discover(uint8_t *valid) {
+    discoveries++; *valid = candidate_bits; return discovery_result;
+}
+int frame_display_rotate_slot(int slot) {
+    assert(attempts < 8);
+    displayed[attempts] = slot; attempted[attempts++] = s_last_minute;
+    if (attempts == 1) {
+        /* 用通知模拟worker执行期间跨过三分钟；回调不得调用执行体。 */
+        for (int minute = 9; minute <= 11; minute++) {
+            clock_us = minute * MINUTE_US + 10 * NOTIFY_US;
+            notify_many();
+        }
+    }
+    return display_result;
+}
+static void record_error(const char *fmt, ...) { (void)fmt; errors++; }
+static void reset(void) {
+    s_worker = NULL; s_timer = NULL;
+    errors = tasks = timers = starts = task_deletes = timer_deletes = 0;
+    task_fail = timer_fail = start_fail = delete_fail = 0;
+    notification = 0; waits = attempts = 0; clock_us = 7 * MINUTE_US + 58 * NOTIFY_US;
+    discoveries = display_result = 0;
+    recover_after_busy = false;
+    candidate_bits = 0x85; discovery_result = STORE_BOOT_READY;
+}
+int main(void) {
+    const char *valid[] = {"* *", "0 0", "59 23", "* 23", "59 *", " 007\t08 "};
+    const int minutes[] = {-1, 0, 59, -1, 59, 7}, hours[] = {-1, 0, 23, 23, -1, 8};
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        int m = 99, h = 99;
+        assert(cron_parse(valid[i], &m, &h) && m == minutes[i] && h == hours[i]);
+    }
+    const char *invalid[] = {NULL, "", "*", "** *", "* **", "60 *", "* 24",
+        "-1 0", "+1 0", "1.0 0", "*/2 *", "1,2 *", "1-2 *", "* * *",
+        "* *\n", "1\n2", "9999999999999999999999 0"};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        int m = 99, h = 99;
+        assert(!cron_parse(invalid[i], &m, &h) && m == 99 && h == 99);
+    }
+    assert(cron_parse("0 0", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 1438;
+    assert(!minute_due(1439) && minute_due(1440) && !minute_due(1440));
+    assert(cron_parse("59 23", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 1438; assert(minute_due(1439) && !minute_due(1440));
+    assert(cron_parse("* 23", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 1378;
+    assert(!minute_due(1379) && minute_due(1380) && minute_due(1439) && !minute_due(1440));
+    assert(cron_parse("0 *", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 58;
+    assert(!minute_due(59) && minute_due(60) && !minute_due(61));
+    assert(cron_parse("* *", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 7;
+    assert(!minute_due(7) && !minute_due(6) && minute_due(8) && !minute_due(8));
+    assert(minute_due(UINT64_C(1) << 32) && !minute_due(UINT64_C(1) << 32));
+
+    reset(); task_fail = 1;
+    assert(local_rule_start(-1) != 0 && errors == 1 && !timers && !s_worker && !s_timer);
+    reset(); timer_fail = 1;
+    assert(local_rule_start(-1) != 0 && errors == 1 && task_deletes == 1);
+    assert(!starts && !timer_deletes && !s_worker && !s_timer);
+    reset(); start_fail = 1;
+    assert(local_rule_start(-1) != 0 && errors == 1 && task_deletes == 1 && timer_deletes == 1);
+    assert(!s_worker && !s_timer);
+    reset(); start_fail = delete_fail = 1;
+    assert(local_rule_start(-1) != 0 && errors == 2 && task_deletes == 1 && timer_deletes == 1);
+    assert(!s_worker && s_timer == &timer_object);
+    assert(local_rule_start(-1) != 0 && tasks == 1 && timers == 1);
+
+    reset(); assert(local_rule_start(0) == 0 && s_last_minute == 7 && s_cursor == 0);
+    assert(local_rule_start(0) != 0 && tasks == 1 && timers == 1);
+    display_result = -1;
+    errors = 0;
+    if (setjmp(finished) == 0) entry(NULL);
+    assert(attempts == 3 && errors == 3);
+    assert(attempted[0] == 8 && attempted[1] == 11 && attempted[2] == 12);
+    assert(displayed[0] == 2 && displayed[1] == 2 && displayed[2] == 2 && s_cursor == 0);
+    assert(discoveries == 3);
+    assert(tasks == 1 && !task_deletes && !timer_deletes && !notification);
+
+    reset(); assert(local_rule_start(0) == 0);
+    display_result = -1; recover_after_busy = true;
+    if (setjmp(finished) == 0) entry(NULL);
+    assert(attempts == 3 && errors == 1 && s_cursor == 7);
+    assert(displayed[0] == 2 && displayed[1] == 2 && displayed[2] == 7);
+
+    reset(); assert(local_rule_start(0) == 0);
+    if (setjmp(finished) == 0) entry(NULL);
+    assert(attempts == 3 && !errors && s_cursor == 0);
+    assert(displayed[0] == 2 && displayed[1] == 7 && displayed[2] == 0);
+    assert(attempted[0] == 8 && attempted[1] == 11 && attempted[2] == 12);
+
+    reset(); assert(local_rule_start(-1) == 0 && s_cursor == -1);
+    if (setjmp(finished) == 0) entry(NULL);
+    assert(displayed[0] == 0 && displayed[1] == 2 && displayed[2] == 7 && s_cursor == 7);
+
+    reset(); candidate_bits = 0x80; assert(local_rule_start(7) == 0);
+    if (setjmp(finished) == 0) entry(NULL);
+    assert(attempts == 3 && !errors && s_cursor == 7);
+    assert(displayed[0] == 7 && displayed[1] == 7 && displayed[2] == 7);
+
+    for (int state = 0; state < 3; state++) {
+        reset(); candidate_bits = 0;
+        discovery_result = state == 0 ? STORE_BOOT_EMPTY :
+                           state == 1 ? STORE_BOOT_ERROR : STORE_BOOT_READY;
+        assert(local_rule_start(2) == 0);
+        if (setjmp(finished) == 0) entry(NULL);
+        assert(discoveries == 3 && errors == 3 && !attempts && s_cursor == 2);
+        discoveries = 0;
+        assert(execute_rule() != ESP_OK && discoveries == 1 && !attempts && s_cursor == 2);
+        candidate_bits = 0x85; discovery_result = STORE_BOOT_READY;
+        display_result = -1;
+        assert(execute_rule() != ESP_OK && attempts == 1 && displayed[0] == 7 && s_cursor == 2);
+        display_result = 0;
+        assert(execute_rule() == ESP_OK && attempts == 2 && displayed[1] == 7 && s_cursor == 7);
+    }
+    reset(); assert(local_rule_start(-2) != 0 && errors == 1 && !tasks && !timers);
+    reset(); assert(local_rule_start(8) != 0 && errors == 1 && !tasks && !timers);
+    puts("actual local rule: cron, dedup, coalesced catchup, cursor/empty/single/failures PASS");
+}
+""")
+
     def test_actual_readonly_store_candidates(self):
         (self.work / "esp_err.h").write_text(ERR_HEADER)
         (self.work / "esp_log.h").write_text("""
@@ -504,6 +779,23 @@ void xSemaphoreGive(SemaphoreHandle_t lock);
         fixture.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
                                         768, 552, len(payload),
                                         binascii.crc_hqx(payload, 0xFFFF), 0) + payload)
+        alternate_payload = bytes(value ^ 0x55 for value in payload)
+        alternate = self.work / "stored-alternate.bin"
+        alternate.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
+                                          768, 552, len(alternate_payload),
+                                          binascii.crc_hqx(alternate_payload, 0xFFFF), 0)
+                              + alternate_payload)
+        portrait_payload = bytearray(105984)
+        for y in range(768):
+            for x in range(552):
+                dx, dy = 767 - y, x
+                color = (payload[dy * 192 + dx // 4] >> (6 - dx % 4 * 2)) & 3
+                portrait_payload[y * 138 + x // 4] |= color << (6 - x % 4 * 2)
+        portrait = self.work / "stored-portrait.bin"
+        portrait.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
+                                         552, 768, len(portrait_payload),
+                                         binascii.crc_hqx(portrait_payload, 0xFFFF), 0)
+                             + portrait_payload)
         code = r"""
 #include <assert.h>
 #include <stdio.h>
@@ -515,9 +807,11 @@ void xSemaphoreGive(SemaphoreHandle_t lock);
 static int errors, warns, absent, open_error, count_error, alive_error;
 static int creates, takes, gives, held, opens, closes, reads, read_fail, mutex_fail, lock_fail;
 static uint8_t count_value, alive_value;
-static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000];
+static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000], alternate[106000], portrait[106000];
 static esp_partition_t part;
-static int mutex_object;
+static int mutex_object, frame_lock;
+static void *active_lock;
+static int frame_lock_fail, frame_read_fail, frame_map_fail, frame_reads;
 const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name) {
     assert(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_ANY);
     assert(!strcmp(name, "store")); return absent ? NULL : &part;
@@ -525,6 +819,10 @@ const esp_partition_t *esp_partition_find_first(int type, int subtype, const cha
 esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *data, size_t n) {
     assert(held && p == &part && off <= part.size && n <= part.size - off && n <= 1024);
     reads++; if (reads == read_fail) return -8;
+    if (active_lock == &frame_lock) {
+        assert(n == 16); frame_reads++;
+        if (frame_read_fail) return -8;
+    }
     memcpy(data, flash + off, n); return ESP_OK;
 }
 esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const void *data, size_t n) {
@@ -554,14 +852,20 @@ esp_err_t nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value) {
 esp_err_t nvs_commit(nvs_handle_t handle) { (void)handle; abort(); }
 void *xSemaphoreCreateMutex(void) { creates++; return mutex_fail ? NULL : &mutex_object; }
 int xSemaphoreTake(void *lock, int timeout) {
-    assert(lock == &mutex_object && timeout == 5000 && !held);
-    takes++; if (lock_fail) return 0; held = 1; return pdTRUE;
+    assert((lock == &mutex_object || lock == &frame_lock) && timeout == 5000 && !held);
+    takes++;
+    if (lock_fail || (lock == &frame_lock && frame_lock_fail)) return 0;
+    held = 1; active_lock = lock; return pdTRUE;
 }
-void xSemaphoreGive(void *lock) { assert(lock == &mutex_object && held); held = 0; gives++; }
+void xSemaphoreGive(void *lock) {
+    assert((lock == &mutex_object || lock == &frame_lock) && held && active_lock == lock);
+    held = 0; active_lock = NULL; gives++;
+}
 #include "store.c"
 static void reset(void) {
     errors = warns = absent = open_error = count_error = alive_error = 0;
     creates = takes = gives = held = opens = closes = reads = read_fail = mutex_fail = lock_fail = 0;
+    frame_lock_fail = frame_read_fail = frame_map_fail = frame_reads = 0; active_lock = NULL;
     s_lock = NULL; count_value = 1; alive_value = 1;
     part.size = sizeof(flash);
     memset(flash, 0xFF, sizeof(flash));
@@ -576,12 +880,20 @@ static void check(store_boot_result_t expected, uint8_t bits) {
     assert(!memcmp(flash, before, sizeof(flash)));
 }
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 4);
     FILE *f = fopen(argv[1], "rb");
     assert(f && fread(fixture, 1, sizeof(fixture), f) == sizeof(fixture));
     assert(fclose(f) == 0);
+    f = fopen(argv[2], "rb");
+    assert(f && fread(alternate, 1, sizeof(alternate), f) == sizeof(alternate));
+    assert(fclose(f) == 0 && memcmp(fixture + 16, alternate + 16, 105984));
+    f = fopen(argv[3], "rb");
+    assert(f && fread(portrait, 1, sizeof(portrait), f) == sizeof(portrait));
+    assert(fclose(f) == 0);
     reset(); check(STORE_BOOT_READY, 1); assert(reads == 105 && errors == 0 && warns == 0);
     assert(store_slot_phys(0) == 0 && store_slot_phys(1) == -1);
+    for (int repeat = 0; repeat < 3; repeat++) check(STORE_BOOT_READY, 1);
+    assert(creates == 1 && reads == 420);
     reset(); absent = 1; check(STORE_BOOT_EMPTY, 0); assert(!takes && !opens && !reads);
     reset(); part.size = STORE_SLOT_SZ - 1; check(STORE_BOOT_EMPTY, 0); assert(!reads && !opens);
     reset(); open_error = ESP_ERR_NVS_NOT_FOUND;
@@ -633,11 +945,185 @@ int main(int argc, char **argv) {
     puts("real store: readonly metadata, holes/capacity, complete CRC, bad slots and I/O separation PASS");
 }
 """
-        self.compile_run(code, args=(fixture,))
+        # Exercise the real execution -> store/CRC -> frame/mmap path in the same
+        # flash harness; only SDK primitives and the physical panel are mocked.
+        frame = (SRC / "frame.c").read_text()
+        display = '#include <stdlib.h>\n' + frame[frame.index("static int frame_display_slot_common("):]
+        rule = (SRC / "local_rule.c").read_text()
+        execute = rule[rule.index("static bool minute_due("):
+                       rule.index("static void worker(void *arg)")]
+        display_mocks = r"""
+#include <stdbool.h>
+#define ESP_FAIL -1
+#define ESP_ERR_NOT_FOUND 2
+#define ESP_PARTITION_MMAP_DATA 0
+typedef unsigned esp_partition_mmap_handle_t;
+static void *s_fb_mutex = &frame_lock;
+static uint16_t s_fw, s_fh;
+static int s_cursor, maps, unmaps, displays, sleeps, display_fail, sleep_fail;
+static int s_cron_minute = -1, s_cron_hour = -1;
+static uint64_t s_last_minute;
+static bool distinct_images;
+static bool portrait_display;
+static int alloc_fail, allocations, frees;
+static void *rotate_alloc(size_t n) {
+    assert(n == 105984); allocations++; return alloc_fail ? NULL : malloc(n);
+}
+static void rotate_free(void *p) { if (p) frees++; free(p); }
+#define malloc rotate_alloc
+#define free rotate_free
+static const uint8_t *mapped_source;
+static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
+    return w == 768 && h == 552 && len == 105984;
+}
+static int esp_partition_mmap(const esp_partition_t *p, uint32_t off, uint32_t n,
+                             int type, const void **out, unsigned *handle) {
+    assert(held && p == &part && n == STORE_SLOT_SZ && type == ESP_PARTITION_MMAP_DATA);
+    assert(off <= part.size && n <= part.size - off);
+    maps++;
+    if (frame_map_fail) return -8;
+    mapped_source = flash + off + 16; *out = flash + off; *handle = 123;
+    return ESP_OK;
+}
+static void esp_partition_munmap(unsigned handle) {
+    assert(held && handle == 123); unmaps++;
+}
+static int epd_display_2bpp_wh(const uint8_t *p, uint16_t w, uint16_t h) {
+    assert(held && (portrait_display ? p != mapped_source : p == mapped_source) && w == 768 && h == 552);
+    const uint8_t *expected = distinct_images && p == flash + 7 * STORE_SLOT_SZ + 16
+                              ? alternate + 16 : fixture + 16;
+    assert(!memcmp(p, expected, 105984));
+    displays++; return display_fail;
+}
+static int epd_display_2bpp_wh_once(const uint8_t *p, uint16_t w, uint16_t h) {
+    return epd_display_2bpp_wh(p, w, h);
+}
+static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_fail; }
+"""
+        integrated_cases = r"""
+    reset(); alive_value = 0xA4; count_value = 3; s_cursor = 0;
+    flash[2 * STORE_SLOT_SZ] = 0; memcpy(before, flash, sizeof(flash));
+    maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+    assert(execute_rule() == ESP_OK && s_cursor == 1 && mapped_source == flash + 5 * STORE_SLOT_SZ + 16);
+    assert(execute_rule() == ESP_OK && s_cursor == 2 && mapped_source == flash + 7 * STORE_SLOT_SZ + 16);
+    assert(execute_rule() == ESP_OK && s_cursor == 1);
+    assert(creates == 1 && maps == 3 && unmaps == 3 && displays == 3 && sleeps == 3);
+    display_fail = -1;
+    assert(execute_rule() != ESP_OK && s_cursor == 1 && displays == 4 && sleeps == 3);
+    display_fail = 0; sleep_fail = -1;
+    assert(execute_rule() != ESP_OK && s_cursor == 1 && displays == 5 && sleeps == 4);
+    sleep_fail = 0;
+    assert(execute_rule() == ESP_OK && s_cursor == 2 && displays == 6 && sleeps == 5);
+    assert(unmaps == maps && !held && gives == takes && !memcmp(flash, before, sizeof(flash)));
+    read_fail = reads + 1;
+    assert(execute_rule() != ESP_OK && s_cursor == 2 && displays == 6);
+    read_fail = 0; alive_value = 0;
+    assert(execute_rule() == ESP_ERR_NOT_FOUND && s_cursor == 2 && displays == 6);
+    alive_value = 0x80; count_value = 1; s_cursor = -1;
+    assert(execute_rule() == ESP_OK && s_cursor == 0);
+    assert(execute_rule() == ESP_OK && s_cursor == 0);
+    assert(mapped_source == flash + 7 * STORE_SLOT_SZ + 16 && displays == 8);
+    assert(!held && gives == takes && maps == unmaps && creates == 1);
+    assert(!memcmp(flash, before, sizeof(flash)));
+    /* 故障只在完整CRC扫描成功后的frame准备阶段；同分钟不重试，下一分钟才恢复。 */
+    for (int failure = 0; failure < 3; failure++) {
+        reset(); alive_value = 0xA4; count_value = 3; s_cursor = 0; s_last_minute = 10;
+        maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+        frame_lock_fail = failure == 0;
+        frame_read_fail = failure == 1;
+        frame_map_fail = failure == 2;
+        assert(minute_due(11) && execute_rule() == ESP_FAIL && s_cursor == 0);
+        assert(errors == 1 && creates == 1 && opens == 1 && closes == 1);
+        assert(!held && !active_lock && !displays && !sleeps && !unmaps);
+        assert(frame_reads == (failure != 0) && maps == (failure == 2));
+        assert(takes == 2 && gives == (failure == 0 ? 1 : 2));
+        const int failed_reads = reads, failed_takes = takes;
+        assert(!minute_due(11) && reads == failed_reads && takes == failed_takes);
+        assert(!memcmp(flash, before, sizeof(flash)));
+
+        frame_lock_fail = frame_read_fail = frame_map_fail = 0;
+        assert(minute_due(12) && execute_rule() == ESP_OK && s_cursor == 1);
+        assert(mapped_source == flash + 5 * STORE_SLOT_SZ + 16);
+        assert(displays == 1 && sleeps == 1 && unmaps == 1 && maps == 1 + (failure == 2));
+        assert(creates == 1 && !held && !active_lock);
+        assert(gives == takes - (failure == 0) && !memcmp(flash, before, sizeof(flash)));
+    }
+    puts("P03 actual scan/frame preparation: lock/header/map failures, dedup and recovery PASS");
+    reset(); alive_value = 0xA0; count_value = 2; s_cursor = -1; s_last_minute = 20;
+    maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+    distinct_images = true;
+    memcpy(flash + 7 * STORE_SLOT_SZ, alternate, sizeof(alternate));
+    memcpy(before, flash, sizeof(flash));
+    /* 两张不同原图独立CRC，通过洞映射轮播；整payload断言包括首图白条所在区域。 */
+    for (uint64_t minute = 21; minute <= 24; minute++) {
+        assert(minute_due(minute) && execute_rule() == ESP_OK);
+        assert(s_cursor == (int)((minute - 21) % 2));
+        assert(mapped_source == flash + (s_cursor ? 7 : 5) * STORE_SLOT_SZ + 16);
+        assert(!minute_due(minute) && displays == (int)(minute - 20));
+    }
+    display_fail = -1;
+    assert(minute_due(25) && execute_rule() == ESP_FAIL && s_cursor == 1);
+    assert(displays == 5 && sleeps == 4);
+    display_fail = 0;
+    assert(minute_due(26) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 6 && sleeps == 5 && !memcmp(flash, before, sizeof(flash)));
+
+    /* 模拟下一次扫描前另一张图尾部损坏，不重算CRC；只允许仍有效的原图。 */
+    flash[7 * STORE_SLOT_SZ + 105999] ^= 1;
+    memcpy(before, flash, sizeof(flash));
+    assert(minute_due(27) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 7 && sleeps == 6 && mapped_source == flash + 5 * STORE_SLOT_SZ + 16);
+    assert(!memcmp(flash, before, sizeof(flash)));
+    memcpy(flash + 7 * STORE_SLOT_SZ, alternate, sizeof(alternate));
+    memcpy(before, flash, sizeof(flash));
+    assert(minute_due(28) && execute_rule() == ESP_OK && s_cursor == 1);
+    assert(displays == 8 && sleeps == 7 && mapped_source == flash + 7 * STORE_SLOT_SZ + 16);
+    assert(maps == unmaps && takes == gives && creates == 1 && !held && !active_lock);
+    assert(!memcmp(flash, before, sizeof(flash)));
+    puts("P03 distinct original images: full pixels, minutes/wrap, failure and CRC exclusion PASS");
+    reset(); distinct_images = false; portrait_display = true;
+    alive_value = 0x80; count_value = 1; s_cursor = -1; s_last_minute = 30;
+    maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+    memcpy(flash + 7 * STORE_SLOT_SZ, portrait, sizeof(portrait));
+    memcpy(before, flash, sizeof(flash));
+    check(STORE_BOOT_EMPTY, 0); /* P02首图仍拒绝竖帧，不改变原格式门。 */
+    uint8_t valid;
+    assert(store_rotate_discover(&valid) == STORE_BOOT_READY && valid == 1);
+    assert(minute_due(31) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 1 && sleeps == 1 && allocations == 1 && frees == 1);
+    s_cursor = -1; alloc_fail = 1;
+    assert(minute_due(32) && execute_rule() == ESP_FAIL && s_cursor == -1);
+    assert(displays == 1 && sleeps == 1 && allocations == 2 && frees == 1);
+    assert(!minute_due(32));
+    alloc_fail = 0; display_fail = -1;
+    assert(minute_due(33) && execute_rule() == ESP_FAIL && s_cursor == -1);
+    assert(displays == 2 && sleeps == 1 && allocations == 3 && frees == 2);
+    display_fail = 0;
+    assert(minute_due(34) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 3 && sleeps == 2 && allocations == 4 && frees == 3);
+    s_cursor = -1; sleep_fail = -1;
+    assert(minute_due(35) && execute_rule() == ESP_FAIL && s_cursor == -1);
+    assert(displays == 4 && sleeps == 3 && allocations == 5 && frees == 4);
+    sleep_fail = 0;
+    assert(minute_due(36) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 5 && sleeps == 4 && allocations == 6 && frees == 5);
+    assert(maps == unmaps && takes == gives && !held && !memcmp(flash, before, sizeof(flash)));
+    flash[7 * STORE_SLOT_SZ + 105999] ^= 1;
+    assert(store_rotate_discover(&valid) == STORE_BOOT_EMPTY && valid == 0);
+    memcpy(flash + 7 * STORE_SLOT_SZ, portrait, sizeof(portrait));
+    flash[7 * STORE_SLOT_SZ + 5] ^= 1; /* 553x768仍拒绝，不扩大到任意尺寸。 */
+    assert(store_rotate_discover(&valid) == STORE_BOOT_EMPTY && valid == 0);
+    puts("P03 portrait: full clockwise pixels, original CRC, allocation/failure cleanup and P02 gate PASS");
+    puts("actual rotate -> readonly store/CRC/holes -> original frame/panel, cursor and failures PASS");
+"""
+        code = code.replace('#include "store.c"',
+                            '#include "store.c"\n' + display_mocks + display + execute)
+        code = code.replace('    puts("real store:', integrated_cases + '    puts("real store:')
+        self.compile_run(code, args=(fixture, alternate, portrait))
 
     def test_actual_stored_display_failure_phase(self):
         frame = (SRC / "frame.c").read_text()
-        display = frame[frame.index("static int frame_display_slot_common("):]
+        display = '#include <stdlib.h>\n' + frame[frame.index("static int frame_display_slot_common("):]
         mocks = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -650,6 +1136,7 @@ int main(int argc, char **argv) {
 #define STORE_MAGIC0 0xA5
 #define STORE_MAGIC1 0x5A
 #define STORE_SLOT_SZ 131072u
+#define STORE_SLOT_MAX 8u
 #define ESP_PARTITION_MMAP_DATA 0
 typedef struct { unsigned size; } esp_partition_t;
 typedef unsigned esp_partition_mmap_handle_t;
@@ -658,7 +1145,7 @@ static const char *TAG = "frame";
 static void *s_fb_mutex = &partition;
 static uint16_t s_fw, s_fh;
 static uint8_t header[16] = {0xA5, 0x5A, 1, 1, 3, 0, 2, 40, 0, 1, 158, 0};
-static int errors, takes, gives, maps, unmaps, displays, sleeps, held;
+static int errors, takes, gives, maps, unmaps, displays, sleeps, held, reads, physical_slot = 5;
 static int lock_error, missing, read_error, map_error, driver_error, sleep_error;
 #define ESP_LOGE(tag, ...) ((void)(tag), errors++)
 static int xSemaphoreTake(void *lock, int timeout) {
@@ -667,9 +1154,10 @@ static int xSemaphoreTake(void *lock, int timeout) {
 }
 static void xSemaphoreGive(void *lock) { assert(lock == &partition && held); held = 0; gives++; }
 static const esp_partition_t *store_part(void) { return missing ? NULL : &partition; }
-static int store_slot_phys(int slot) { assert(slot == 1); return 5; }
+static int store_slot_phys(int slot) { assert(slot == 1); return physical_slot; }
 static int esp_partition_read(const esp_partition_t *p, uint32_t off, void *out, size_t n) {
     assert(held && p == &partition && off == 5 * STORE_SLOT_SZ && n == 16);
+    reads++;
     if (read_error) return -1; __builtin_memcpy(out, header, n); return 0;
 }
 static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
@@ -686,11 +1174,15 @@ static int epd_display_2bpp_wh(const uint8_t *p, uint16_t w, uint16_t h) {
     assert(held && p == header + 16 && w == 768 && h == 552);
     displays++; return driver_error;
 }
+static int epd_display_2bpp_wh_once(const uint8_t *p, uint16_t w, uint16_t h) {
+    return epd_display_2bpp_wh(p, w, h);
+}
 static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_error; }
 """
         cases = r"""
 static void reset(void) {
     errors = takes = gives = maps = unmaps = displays = sleeps = held = 0;
+    reads = 0; physical_slot = 5; partition.size = 8 * STORE_SLOT_SZ;
     lock_error = missing = read_error = map_error = driver_error = sleep_error = 0;
 }
 int main(void) {
@@ -714,6 +1206,25 @@ int main(void) {
     assert(unmaps == 1 && gives == 1 && !errors);
     reset();
     assert(frame_display_slot(1) == 0 && displays == 1 && sleeps == 1 && gives == 1);
+    const int bad_physical[] = {-1, 8, 2147483647};
+    for (unsigned i = 0; i < sizeof(bad_physical) / sizeof(bad_physical[0]); i++) {
+        reset(); physical_slot = bad_physical[i];
+        assert(frame_display_rotate_slot(1) != 0 && errors == 1 && gives == 1);
+        assert(!held && !reads && !maps && !displays && !sleeps);
+    }
+    const unsigned short_partitions[] = {0, 5 * STORE_SLOT_SZ, 6 * STORE_SLOT_SZ - 1};
+    for (unsigned i = 0; i < sizeof(short_partitions) / sizeof(short_partitions[0]); i++) {
+        reset(); partition.size = short_partitions[i];
+        assert(frame_display_rotate_slot(1) != 0 && errors == 1 && gives == 1);
+        assert(!held && !reads && !maps && !displays && !sleeps);
+    }
+    reset(); partition.size = 6 * STORE_SLOT_SZ;
+    assert(frame_display_rotate_slot(1) == 0 && reads == 1 && maps == 1 && displays == 1);
+    assert(unmaps == 1 && gives == 1 && sleeps == 1 && !held && !errors);
+    reset(); partition.size = 6 * STORE_SLOT_SZ - 1;
+    assert(frame_display_boot_slot(1, &started) == 0 && started && displays == 1);
+    reset(); partition.size = 6 * STORE_SLOT_SZ - 1;
+    assert(frame_display_slot(1) == 0 && displays == 1);
     puts("real stored display: prepare/display phase, single map release and panel sleep PASS");
 }
 """
@@ -925,7 +1436,7 @@ int main(void) {
         app_main();
         assert(gpio_calls == 3 && adc_units == 1 && adc_channels == 1);
         assert(monitor_calls == 1 && usb_timer.active && activities == 0);
-        assert(epd_calls == 0 && frame_calls == 0 && card_calls == 0);
+        assert(epd_calls == 0 && frame_calls == 0 && card_calls == 0 && rule_calls == 0);
         if (pending) {
             assert(!power_self_locked() && lock_level == 0 && key_timer.active);
             poll_usb(); assert(reads == 0);
@@ -1165,6 +1676,10 @@ int spi_bus_free(int host);
         frame = (SRC / "frame.c").read_text()
         commit = frame[frame.index("int frame_blob_commit_display_started("):
                        frame.index("/* ---------------- 生命周期")]
+        display = '#include <stdlib.h>\n' + frame[frame.index("static int frame_display_slot_common("):]
+        rule = (SRC / "local_rule.c").read_text()
+        gate_and_execute = rule[rule.index("static bool minute_due("):
+                                rule.index("static void worker(void *arg)")]
         code = r"""
 #include <assert.h>
 #include <stdio.h>
@@ -1172,6 +1687,7 @@ int spi_bus_free(int host);
 #include "epd_drv.c"
 static int dc, cs = 1, current_cmd = -1, busy_reads, fail_cmd = -1, fail_data;
 static int fail_at, cmd_counts[256], injected, busy_cmd = -2, no_edge;
+static bool fail_first_only;
 static int row_fail, rows, reset_count;
 static int gpio_configs, gpio_fail_at, level_sets, level_fail_at;
 static int bus_error, device_error, free_error, bus_calls, device_calls, free_calls;
@@ -1244,7 +1760,7 @@ int spi_device_polling_transmit(spi_device_handle_t handle, spi_transaction_t *t
         if (row_fail) { injected++; return -1; }
     }
     if (current_cmd == fail_cmd && dc == fail_data &&
-        cmd_counts[current_cmd] >= fail_at) {
+        cmd_counts[current_cmd] >= fail_at && (!fail_first_only || injected == 0)) {
         injected++;
         return -1;
     }
@@ -1265,6 +1781,7 @@ static void reset_test(void) {
     rst_fail_level = -1; rst_calls = 0;
     gate_pin = -1; gate_level = gate_calls = release_calls = spi_calls = release_error = 0;
     gate_cmd = -1; gate_skip = 0;
+    fail_first_only = false;
 }
 """
         cases = r"""
@@ -1454,7 +1971,86 @@ int main(void) {
     printf("real driver/SPI: %d command/data/BUSY cases + A1 init BUSY PASS\n", cases);
 }
 """
-        self.compile_run(code + commit + cases, flags=("-DMOINK_HW=1",))
+        rotate_mocks = r"""
+#define ESP_FAIL -1
+#define ESP_ERR_NOT_FOUND 2
+#define STORE_SLOT_MAX 8u
+#define STORE_SLOT_SZ 131072u
+#define STORE_MAGIC0 0xA5
+#define STORE_MAGIC1 0x5A
+#define ESP_PARTITION_MMAP_DATA 0
+#define pdTRUE 1
+typedef struct { unsigned size; } esp_partition_t;
+typedef unsigned esp_partition_mmap_handle_t;
+typedef enum { STORE_BOOT_ERROR = -1, STORE_BOOT_READY = 0, STORE_BOOT_EMPTY = 1 } store_boot_result_t;
+static esp_partition_t rotate_partition = {8 * STORE_SLOT_SZ};
+static int s_cursor, s_cron_minute = -1, s_cron_hour = -1;
+static uint64_t s_last_minute;
+static bool rotate_locked;
+static store_boot_result_t store_rotate_discover(uint8_t *valid) {
+    assert(!rotate_locked); *valid = 3; return STORE_BOOT_READY;
+}
+static const esp_partition_t *store_part(void) { return &rotate_partition; }
+static int store_slot_phys(int slot) { assert(slot == 0 || slot == 1); return slot + 2; }
+static int xSemaphoreTake(int mutex, int ticks) {
+    (void)mutex; assert(ticks == 5000 && !rotate_locked); rotate_locked = true; return pdTRUE;
+}
+static int esp_partition_read(const esp_partition_t *p, uint32_t off, void *out, size_t n) {
+    assert(rotate_locked && p == &rotate_partition && off == 3 * STORE_SLOT_SZ && n == 16);
+    const uint8_t header[16] = {0xA5, 0x5A, 1, 1, 3, 0, 2, 40, 0, 1, 158, 0};
+    memcpy(out, header, n); return 0;
+}
+static int esp_partition_mmap(const esp_partition_t *p, uint32_t off, uint32_t n,
+                             int type, const void **out, unsigned *handle) {
+    assert(rotate_locked && p == &rotate_partition && off == 3 * STORE_SLOT_SZ);
+    assert(n == STORE_SLOT_SZ && type == ESP_PARTITION_MMAP_DATA);
+    frame_maps++; *out = blob; *handle = 123; return 0;
+}
+static void esp_partition_munmap(unsigned handle) {
+    assert(rotate_locked && handle == 123); unmaps++;
+}
+"""
+        code = code.replace(
+            'static void xSemaphoreGive(int mutex) { (void)mutex; releases++; }',
+            'static bool rotate_locked;\n'
+            'static void xSemaphoreGive(int mutex) { (void)mutex; releases++; rotate_locked = false; }')
+        rotate_mocks = rotate_mocks.replace("static bool rotate_locked;\n", "")
+        rotate_cases = r"""
+    /* 首次refresh命令失败只注入一次：旧入口可第二次成功，P03必须立即失败。 */
+    for (int panel = 0; panel <= 1; panel++) {
+        assert(epd_set_panel((epd_panel_t)panel) == 0);
+        reset_test(); fail_cmd = 0x12; fail_first_only = true;
+        assert(epd_display_2bpp_wh(blob + 16, 768, 552) == 0);
+        assert(injected == 1 && cmd_counts[0x12] == 2 && rows == 1104);
+
+        reset_test(); fail_cmd = 0x12; fail_first_only = true;
+        s_cursor = 0; s_last_minute = 10;
+        assert(minute_due(11) && execute_rule() != ESP_OK);
+        assert(injected == 1 && cmd_counts[0x12] == 1 && cmd_counts[0x10] == (panel ? 1 : 552));
+        assert(rows == 552 && s_cursor == 0 && !rotate_locked);
+        assert(unmaps == 1 && releases == 1 && frame_maps == 1);
+        assert(cmd_counts[0x02] == 0 && cmd_counts[0x07] == 0);
+        assert(!minute_due(11) && rows == 552 && cmd_counts[0x12] == 1);
+
+        assert(minute_due(12) && execute_rule() == ESP_OK && s_cursor == 1);
+        assert(cmd_counts[0x12] == 2 && rows == 1104 && injected == 1);
+        assert(unmaps == 2 && releases == 2 && frame_maps == 2 && !rotate_locked);
+        assert(cmd_counts[0x02] == 1 && cmd_counts[0x07] == 1);
+
+        reset_test(); no_edge = 1; s_cursor = 0; s_last_minute = 20;
+        assert(minute_due(21) && execute_rule() != ESP_OK && s_cursor == 0);
+        assert(cmd_counts[0x12] == 1 && rows == 552 && !rotate_locked);
+        assert(unmaps == 1 && releases == 1 && cmd_counts[0x02] == 0);
+        assert(!minute_due(21));
+        no_edge = 0;
+        assert(minute_due(22) && execute_rule() == ESP_OK && s_cursor == 1);
+        assert(cmd_counts[0x12] == 2 && rows == 1104 && unmaps == 2 && releases == 2);
+    }
+    puts("P03 actual execute/frame/full driver: first refresh failure no retry, cursor/next minute PASS");
+"""
+        cases = cases.replace('    puts("real RST:', rotate_cases + '    puts("real RST:')
+        self.compile_run(code + commit + rotate_mocks + display + gate_and_execute + cases,
+                         flags=("-DMOINK_HW=1",))
 
     def test_actual_readonly_settings_and_failures(self):
         (self.work / "esp_err.h").write_text(ERR_HEADER)

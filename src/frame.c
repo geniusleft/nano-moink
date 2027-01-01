@@ -567,7 +567,7 @@ esp_err_t frame_upload_handler(httpd_req_t *req)
 
 /* R1.3.0 轮播切图：读 store 槽 -> 校验几何 -> 整屏显示。
    直接 mmap 该槽，不再经 RAM 中转。显示后送面板深睡。 */
-static int frame_display_slot_common(int slot, bool *started)
+static int frame_display_slot_common(int slot, bool *started, bool single_attempt)
 {
     if (started) *started = false;
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
@@ -579,6 +579,14 @@ static int frame_display_slot_common(int slot, bool *started)
     int phys = store_slot_phys(slot);
     if (!sp || phys < 0) {
         ESP_LOGE(TAG, "slot %d unavailable", slot);
+        xSemaphoreGive(s_fb_mutex);
+        return -1;
+    }
+    /* P03映射整槽：先按实际容量限制物理槽，再乘偏移，避免越界/溢出后才交SDK。
+       仅限单次轮播入口；P01/P02既有入口与已批准首图行为不变。 */
+    if (single_attempt && ((uint32_t)phys >= STORE_SLOT_MAX ||
+                           (uint32_t)phys >= sp->size / STORE_SLOT_SZ)) {
+        ESP_LOGE(TAG, "rotate slot %d physical source outside partition", slot);
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
@@ -594,8 +602,9 @@ static int frame_display_slot_common(int slot, bool *started)
                    ((uint32_t)hdr[10] << 8) | hdr[11];
     uint16_t w = (uint16_t)((hdr[4] << 8) | hdr[5]);
     uint16_t h = (uint16_t)((hdr[6] << 8) | hdr[7]);
+    const bool portrait = single_attempt && w == 552 && h == 768 && len == 105984;
     if (hdr[0] != STORE_MAGIC0 || hdr[1] != STORE_MAGIC1 ||
-        !epd_frame_geom_ok(w, h, len)) {
+        !epd_frame_geom_ok(portrait ? 768 : w, portrait ? 552 : h, len)) {
         ESP_LOGE(TAG, "slot %d invalid geometry", slot);
         xSemaphoreGive(s_fb_mutex);
         return -1;
@@ -610,12 +619,42 @@ static int frame_display_slot_common(int slot, bool *started)
         return -1;
     }
 
+    const uint8_t *source = (const uint8_t *)p + 16;
+    uint8_t *rotated = NULL;
+    if (portrait) {
+        rotated = malloc(len);
+        if (!rotated) {
+            ESP_LOGE(TAG, "rotate slot %d buffer allocation failed", slot);
+            esp_partition_munmap(hh);
+            xSemaphoreGive(s_fb_mutex);
+            return -1;
+        }
+        /* 槽内2bpp已按180度打包；直接在打包坐标顺时针90度，四像素写满一字节。
+           仅竖帧临时占一帧RAM，失败在驱动前退出，不写原槽/不补刷。 */
+        for (unsigned y = 0; y < 552; y++) {
+            for (unsigned xb = 0; xb < 192; xb++) {
+                uint8_t byte = 0;
+                for (unsigned k = 0; k < 4; k++) {
+                    const unsigned sy = 767 - (xb * 4 + k);
+                    const uint8_t pixel = (source[sy * 138 + y / 4] >>
+                                           (6 - (y % 4) * 2)) & 3;
+                    byte |= pixel << (6 - k * 2);
+                }
+                rotated[y * 192 + xb] = byte;
+            }
+        }
+        source = rotated;
+        w = 768;
+        h = 552;
+    }
     s_fw = w;
     s_fh = h;
     /* P02只在未进入驱动前允许默认回落，驱动失败可能已改变物理画面，不能二刷。
        当前启动不启用图库写消费者，校验后到映射显示期间原槽保持只读稳定。 */
     if (started) *started = true;
-    int r = epd_display_2bpp_wh((const uint8_t *)p + 16, w, h);
+    int r = single_attempt ? epd_display_2bpp_wh_once(source, w, h)
+                           : epd_display_2bpp_wh(source, w, h);
+    free(rotated);
     esp_partition_munmap(hh);
     xSemaphoreGive(s_fb_mutex);
     if (r == 0) r = epd_panel_deep_sleep();
@@ -624,10 +663,15 @@ static int frame_display_slot_common(int slot, bool *started)
 
 int frame_display_slot(int slot)
 {
-    return frame_display_slot_common(slot, NULL);
+    return frame_display_slot_common(slot, NULL, false);
 }
 
 int frame_display_boot_slot(int slot, bool *started)
 {
-    return frame_display_slot_common(slot, started);
+    return frame_display_slot_common(slot, started, false);
+}
+
+int frame_display_rotate_slot(int slot)
+{
+    return frame_display_slot_common(slot, NULL, true);
 }
