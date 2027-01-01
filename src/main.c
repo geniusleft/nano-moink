@@ -1421,7 +1421,14 @@ void app_main(void)
         s_wake_src  = WAKE_SRC_POWER_ON;
     }
 
-    power_init();
+    if (power_init() != 0) {
+#if MOINK_FPC_OLD
+        /* power_init已保留ADC：错误退出也必须监测已锁/待补锁的USB倒灌，
+           但不再进入EPD/frame/首图。其它板型无此软件安全监测需求。 */
+        power_usb_monitor_start();
+#endif
+        return;
+    }
     status_led_init();
     power_usb_monitor_start();
 

@@ -122,7 +122,7 @@ typedef int epd_panel_t;
 static const char *TAG = "test";
 static int s_wake_bits, s_wake_src;
 static struct { int panel, vrot, wake_s, wake_show, net_on, auto_on; } cfg;
-static int nvs_error, settings_error, epd_error, panel_error, frame_error, card_error;
+static int nvs_error, settings_error, power_error, epd_error, panel_error, frame_error, card_error;
 static int card_calls, frame_calls, warns, errors, lock_calls, monitor_calls;
 static int selected_panel, selected_vrot, wake_bits;
 #define ESP_LOGE(tag, ...) ((void)(tag), errors++)
@@ -137,7 +137,7 @@ static int power_lock_boot(void) { lock_calls++; return 0; }
 static int power_wakeup_causes(void) { return wake_bits; }
 static int wake_src_from_bits(int bits) { return bits; }
 static int power_take_soft_restart(void) { return 0; }
-static void power_init(void) {}
+static int power_init(void) { return power_error; }
 static void status_led_init(void) {}
 static void power_usb_monitor_start(void) { monitor_calls++; }
 static int epd_init(void) { return epd_error; }
@@ -150,7 +150,7 @@ static int boot_card_show(void) { card_calls++; return card_error; }
 
 STARTUP_CASES = r"""
 static void reset(void) {
-    nvs_error = settings_error = epd_error = panel_error = frame_error = card_error = 0;
+    nvs_error = settings_error = power_error = epd_error = panel_error = frame_error = card_error = 0;
     card_calls = frame_calls = warns = errors = lock_calls = monitor_calls = 0;
 }
 int main(void) {
@@ -172,6 +172,8 @@ int main(void) {
     }
     reset(); settings_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0);
+    reset(); power_error = -1; app_main();
+    assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 0 && lock_calls == 1);
     reset(); epd_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 1 && errors == 1);
     reset(); panel_error = -1; app_main();
@@ -254,6 +256,234 @@ class BootCardTests(unittest.TestCase):
                         main.index('#include "esp_log.h"'))
         startup = main[main.index("void app_main(void)"):]
         self.compile_run(STARTUP_TEST + startup + STARTUP_CASES)
+
+    def test_actual_power_wake_gpio_failure(self):
+        power = (SRC / "power.c").read_text()
+        init = power[power.index("int power_init(void)"):
+                     power.index("void power_activity(void)")]
+        code = r"""
+#include <assert.h>
+#include <stdint.h>
+#define ESP_OK 0
+#define PIN_IDX_WAKE 1
+#define PIN_IDX_ADC 0
+#define GPIO_MODE_INPUT 0
+#define GPIO_PULLUP_ENABLE 1
+#define GPIO_PULLDOWN_DISABLE 0
+#define GPIO_INTR_DISABLE 0
+typedef int esp_err_t;
+typedef struct { uint8_t v[8]; } pin_cfg_t;
+typedef struct {
+    uint64_t pin_bit_mask;
+    int mode, pull_up_en, pull_down_en, intr_type;
+} gpio_config_t;
+static const char *TAG = "power";
+static uint8_t s_wake_pin;
+static int s_adc_ch, gpio_error, gpio_calls, adc_calls, activities, errors;
+#define ESP_LOGE(tag, ...) ((void)(tag), errors++)
+#define ESP_LOGI(tag, ...) ((void)(tag))
+static const pin_cfg_t *settings_pins(void) {
+    static const pin_cfg_t pins = {{0,5,4,6,7,1,3,10}};
+    return &pins;
+}
+static int gpio_config(const gpio_config_t *cfg) {
+    assert(cfg->pin_bit_mask == (1ULL << 5) && cfg->mode == GPIO_MODE_INPUT);
+    assert(cfg->pull_up_en == GPIO_PULLUP_ENABLE &&
+           cfg->pull_down_en == GPIO_PULLDOWN_DISABLE &&
+           cfg->intr_type == GPIO_INTR_DISABLE);
+    gpio_calls++; return gpio_error;
+}
+static void power_adc_init(void) { adc_calls++; }
+static void power_activity(void) { activities++; }
+"""
+        cases = r"""
+int main(void) {
+    gpio_error = -1;
+    assert(power_init() != 0 && gpio_calls == 1 && errors == 1);
+    assert(adc_calls == 0 && activities == 0 && s_wake_pin == 5);
+    gpio_error = 0;
+    assert(power_init() == 0 && gpio_calls == 2 && errors == 1);
+    assert(adc_calls == 1 && activities == 1 && s_wake_pin == 5);
+}
+"""
+        self.compile_run(code + init + cases)
+
+    def test_fpc_old_error_exit_keeps_adc_and_usb_monitor(self):
+        power = (SRC / "power.c").read_text()
+        main = (SRC / "main.c").read_text()
+        startup = main[main.index("void app_main(void)"):]
+        declarations_and_init = power[power.index("static const char *TAG"):
+                                      power.index("void power_activity(void)")]
+        lock_and_monitor = power[power.index("void power_lock_gpio_init(void)"):
+                                 power.index("#else /* !MOINK_HAS_SELF_LOCK")]
+        mocks = STARTUP_TEST
+        for obsolete in (
+            '#define MOINK_HW_MARKER "MOINK_HW_VARIANT:fly"\n',
+            'static const char *TAG = "test";\n',
+            'static void power_lock_gpio_init(void) {}\n',
+            'static int power_lock_boot(void) { lock_calls++; return 0; }\n',
+            'static int power_init(void) { return power_error; }\n',
+            'static void power_usb_monitor_start(void) { monitor_calls++; }\n',
+        ):
+            self.assertIn(obsolete, mocks)
+            mocks = mocks.replace(obsolete, "")
+        mocks = mocks.replace("net_on, auto_on;", "net_on, auto_on, setup_done;")
+        mocks = mocks.replace(
+            'static int epd_init(void) { return epd_error; }',
+            'static int epd_calls;\nstatic int epd_init(void) { epd_calls++; return epd_error; }')
+        sdk = r"""
+#include <stddef.h>
+#include <string.h>
+#include "board_variant.h"
+#define RTC_DATA_ATTR
+#define ESP_LOGI(tag, ...) ((void)(tag))
+#define ESP_ERROR_CHECK(result) assert((result) == ESP_OK)
+#define PIN_IDX_ADC 0
+#define PIN_IDX_WAKE 1
+#define GPIO_MODE_INPUT 0
+#define GPIO_MODE_OUTPUT 1
+#define GPIO_PULLUP_ENABLE 1
+#define GPIO_PULLUP_DISABLE 0
+#define GPIO_PULLDOWN_DISABLE 0
+#define GPIO_INTR_DISABLE 0
+#define ADC_UNIT_1 1
+#define ADC_CHANNEL_0 0
+#define ADC_ULP_MODE_DISABLE 0
+#define ADC_ATTEN_DB_12 12
+#define ADC_BITWIDTH_12 12
+#define ESP_TIMER_TASK 0
+#define ESP_RST_DEEPSLEEP 5
+typedef int TickType_t;
+typedef int adc_channel_t;
+typedef int gpio_num_t;
+typedef int esp_reset_reason_t;
+typedef struct { int unit_id, ulp_mode; } adc_oneshot_unit_init_cfg_t;
+typedef struct { int atten, bitwidth; } adc_oneshot_chan_cfg_t;
+typedef void *adc_oneshot_unit_handle_t;
+typedef struct { uint8_t v[8]; } pin_cfg_t;
+typedef struct {
+    uint64_t pin_bit_mask;
+    int mode, pull_up_en, pull_down_en, intr_type;
+} gpio_config_t;
+typedef struct {
+    void (*callback)(void *);
+    void *arg;
+    int dispatch_method;
+    const char *name;
+} esp_timer_create_args_t;
+typedef struct {
+    void (*callback)(void *);
+    void *arg;
+    bool active;
+} timer_t;
+typedef timer_t *esp_timer_handle_t;
+static timer_t key_timer, usb_timer;
+static int adc_object, adc_units, adc_channels, reads, gpio_calls, activities;
+static int lock_level, boot_key, usb_inserted;
+static const pin_cfg_t *settings_pins(void) {
+    static const pin_cfg_t pins = {{MOINK_PIN_ADC, MOINK_PIN_WAKE}};
+    return &pins;
+}
+static int gpio_config(const gpio_config_t *cfg) {
+    gpio_calls++;
+    if (gpio_calls == 3) {
+        assert(cfg->mode == GPIO_MODE_INPUT &&
+               cfg->pin_bit_mask == (1ULL << MOINK_PIN_WAKE));
+        return -1; /* 错误注入只针对power_init，前置自锁判据正常运行。 */
+    }
+    return ESP_OK;
+}
+static int gpio_set_level(gpio_num_t pin, int level) {
+    assert(pin == MOINK_PIN_SELF_LOCK);
+    lock_level = level;
+    return ESP_OK;
+}
+static int gpio_set_direction(gpio_num_t pin, int mode) {
+    assert(pin == MOINK_PIN_SELF_LOCK && mode == GPIO_MODE_OUTPUT);
+    return ESP_OK;
+}
+static int gpio_hold_dis(gpio_num_t pin) {
+    assert(pin == MOINK_PIN_SELF_LOCK); return ESP_OK;
+}
+static void gpio_deep_sleep_hold_dis(void) {}
+static int gpio_get_level(gpio_num_t pin) {
+    assert(pin == MOINK_PIN_WAKE); return boot_key;
+}
+static esp_reset_reason_t esp_reset_reason(void) { return 1; }
+static void esp_rom_delay_us(int us) { (void)us; }
+static int64_t esp_timer_get_time(void) { return 0; }
+static int esp_timer_create(const esp_timer_create_args_t *args,
+                            esp_timer_handle_t *out) {
+    *out = strcmp(args->name, "key_watch") == 0 ? &key_timer : &usb_timer;
+    (*out)->callback = args->callback; (*out)->arg = args->arg;
+    return ESP_OK;
+}
+static int esp_timer_stop(esp_timer_handle_t timer) {
+    timer->active = false; return ESP_OK;
+}
+static int esp_timer_start_periodic(esp_timer_handle_t timer, int64_t us) {
+    if (timer == &usb_timer) {
+        assert(adc_units == 1 && adc_channels == 1 && us == 200000);
+        monitor_calls++;
+    } else assert(us == 20000);
+    timer->active = true; return ESP_OK;
+}
+static int adc_oneshot_new_unit(const adc_oneshot_unit_init_cfg_t *cfg,
+                                adc_oneshot_unit_handle_t *out) {
+    assert(cfg->unit_id == ADC_UNIT_1 && cfg->ulp_mode == ADC_ULP_MODE_DISABLE);
+    adc_units++; *out = &adc_object; return ESP_OK;
+}
+static int adc_oneshot_config_channel(adc_oneshot_unit_handle_t adc,
+                                     adc_channel_t ch,
+                                     const adc_oneshot_chan_cfg_t *cfg) {
+    assert(adc == &adc_object && ch == MOINK_PIN_ADC);
+    assert(cfg->atten == ADC_ATTEN_DB_12 && cfg->bitwidth == ADC_BITWIDTH_12);
+    adc_channels++; return ESP_OK;
+}
+static int adc_oneshot_read(adc_oneshot_unit_handle_t adc, adc_channel_t ch, int *raw) {
+    assert(adc == &adc_object && ch == MOINK_PIN_ADC);
+    reads++; *raw = usb_inserted ? 3400 : 2500; return ESP_OK;
+}
+static void power_activity(void) { activities++; }
+"""
+        cases = r"""
+static void poll_usb(void) {
+    assert(usb_timer.active);
+    usb_timer.callback(usb_timer.arg);
+}
+int main(void) {
+    cfg.panel = 1; cfg.setup_done = 1;
+    for (int pending = 0; pending <= 1; pending++) {
+        s_lock_magic = 0; s_lock_want = 0; s_usb_pwr = false; s_usb_hits = 0;
+        s_adc = NULL; s_key_timer = s_usb_timer = NULL;
+        key_timer = (timer_t){0}; usb_timer = (timer_t){0};
+        adc_units = adc_channels = reads = gpio_calls = activities = 0;
+        monitor_calls = epd_calls = frame_calls = card_calls = 0;
+        lock_level = 0; boot_key = pending ? 1 : 0; usb_inserted = 0;
+        app_main();
+        assert(gpio_calls == 3 && adc_units == 1 && adc_channels == 1);
+        assert(monitor_calls == 1 && usb_timer.active && activities == 0);
+        assert(epd_calls == 0 && frame_calls == 0 && card_calls == 0);
+        if (pending) {
+            assert(!power_self_locked() && lock_level == 0 && key_timer.active);
+            poll_usb(); assert(reads == 0);
+            boot_key = 0;
+            key_timer.callback(key_timer.arg);
+            assert(!key_timer.active);
+        } else assert(!key_timer.active);
+        assert(power_self_locked() && lock_level == 1 && !power_usb_powered());
+        poll_usb(); assert(reads == 1 && power_self_locked());
+        usb_inserted = 1;
+        poll_usb(); poll_usb();
+        assert(power_self_locked() && lock_level == 1);
+        poll_usb();
+        assert(!power_self_locked() && lock_level == 0 && power_usb_powered());
+        assert(reads == 4 && usb_timer.active);
+    }
+}
+"""
+        self.compile_run(mocks + sdk + declarations_and_init + lock_and_monitor +
+                         startup + cases, flags=("-DMOINK_HW=2",))
 
     def test_actual_frame_init_allocation_failures(self):
         frame = (SRC / "frame.c").read_text()
