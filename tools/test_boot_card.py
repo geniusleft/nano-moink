@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P01/P02 host checks: rendering, startup gates and read-only stored candidates."""
+"""P01/P02/P03 host checks: rendering, startup gates, candidates and minute worker."""
 import binascii
 import os
 from pathlib import Path
@@ -243,6 +243,7 @@ static int s_wake_bits, s_wake_src;
 static struct { int panel, vrot, wake_s, wake_show, net_on, auto_on; } cfg;
 static int nvs_error, settings_error, power_error, epd_error, panel_error, frame_error, card_error;
 static int card_calls, frame_calls, warns, errors, lock_calls, monitor_calls;
+static int rule_calls, rule_error;
 static int selected_panel, selected_vrot, wake_bits;
 typedef enum { STORE_BOOT_ERROR = -1, STORE_BOOT_READY = 0, STORE_BOOT_EMPTY = 1 } store_boot_result_t;
 #define STORE_SLOT_MAX 8u
@@ -278,12 +279,20 @@ static uint32_t esp_random(void) { random_calls++; return random_value; }
 static int boot_wallpaper_show(int slot, bool *started) {
     stored_calls++; stored_slot = slot; *started = display_started; return stored_error;
 }
+static int local_rule_start(void) {
+    assert(card_calls + stored_calls > 0 && card_error == 0);
+    assert(stored_error == 0 || card_calls == 1);
+    rule_calls++;
+    if (rule_error) errors++;
+    return rule_error;
+}
 """
 
 STARTUP_CASES = r"""
 static void reset(void) {
     nvs_error = settings_error = power_error = epd_error = panel_error = frame_error = card_error = 0;
     card_calls = frame_calls = warns = errors = lock_calls = monitor_calls = 0;
+    rule_calls = rule_error = 0;
     discovery_result = STORE_BOOT_EMPTY;
     valid_bits = 0; random_value = 0;
     discovery_calls = random_calls = stored_calls = stored_error = display_started = 0;
@@ -296,43 +305,65 @@ int main(void) {
         assert(card_calls == 1 && frame_calls == 1 && lock_calls == 1);
         assert(monitor_calls == 1 && selected_panel == 1 && selected_vrot == 1);
         assert(warns == 0 && errors == 0);
+        assert(rule_calls == 1);
     }
     cfg.panel = 0;
     reset(); app_main();
     assert(warns == 1 && card_calls == 1 && selected_panel == 0 && cfg.panel == 0);
+    assert(rule_calls == 1);
     cfg.panel = 1;
     for (int e = 1; e <= 3; e++) {
         reset(); nvs_error = e; app_main();
-        assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+        assert(card_calls == 0 && frame_calls == 0 && errors == 1 && rule_calls == 0);
     }
     reset(); settings_error = -1; app_main();
-    assert(card_calls == 0 && frame_calls == 0);
+    assert(card_calls == 0 && frame_calls == 0 && rule_calls == 0);
     reset(); power_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 0 && lock_calls == 1);
+    assert(rule_calls == 0);
     reset(); epd_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && monitor_calls == 1 && errors == 1);
+    assert(rule_calls == 0);
     reset(); panel_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 0 && errors == 1);
+    assert(rule_calls == 0);
     reset(); frame_error = -1; app_main();
     assert(card_calls == 0 && frame_calls == 1 && monitor_calls == 1);
+    assert(rule_calls == 0);
     reset(); card_error = -1; app_main();
     assert(card_calls == 1 && frame_calls == 1);
+    assert(rule_calls == 0);
     for (unsigned pick = 0; pick < 6; pick++) {
         reset(); discovery_result = STORE_BOOT_READY; valid_bits = 0x85; random_value = pick;
         app_main();
         const int slots[] = {0, 2, 7};
         assert(stored_slot == slots[pick % 3] && stored_calls == 1 && card_calls == 0);
         assert(discovery_calls == 1 && random_calls == 1 && errors == 0);
+        assert(rule_calls == 1);
     }
     reset(); discovery_result = STORE_BOOT_READY; valid_bits = 0x80; random_value = UINT32_MAX;
     app_main(); assert(stored_slot == 7 && stored_calls == 1 && card_calls == 0);
+    assert(rule_calls == 1);
     reset(); discovery_result = STORE_BOOT_ERROR; valid_bits = 1;
     app_main();
     assert(errors == 1 && card_calls == 1 && stored_calls == 0 && random_calls == 0);
+    assert(rule_calls == 1);
     reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1; stored_error = -1;
     app_main(); assert(errors == 1 && card_calls == 1 && stored_calls == 1);
+    assert(rule_calls == 1);
     reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1; stored_error = -1; display_started = 1;
     app_main(); assert(errors == 1 && card_calls == 0 && stored_calls == 1);
+    assert(rule_calls == 0);
+    reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1;
+    stored_error = card_error = -1; app_main();
+    assert(rule_calls == 0 && stored_calls == 1 && card_calls == 1);
+    reset(); discovery_result = STORE_BOOT_ERROR; card_error = -1; app_main();
+    assert(rule_calls == 0 && stored_calls == 0 && card_calls == 1);
+    reset(); rule_error = -1; app_main();
+    assert(rule_calls == 1 && errors == 1 && card_calls == 1);
+    reset(); rule_error = -1; discovery_result = STORE_BOOT_READY; valid_bits = 1;
+    app_main();
+    assert(rule_calls == 1 && errors == 1 && stored_calls == 1 && card_calls == 0);
 }
 """
 
@@ -454,6 +485,184 @@ void esp_partition_munmap(esp_partition_mmap_handle_t handle);
                         main.index('#include "esp_log.h"'))
         startup = main[main.index("void app_main(void)"):]
         self.compile_run(STARTUP_TEST + startup + STARTUP_CASES)
+
+    def test_actual_local_rule_cron_worker_and_creation_failures(self):
+        (self.work / "esp_err.h").write_text(
+            ERR_HEADER + "\n#define ESP_ERR_NOT_SUPPORTED 2\n")
+        (self.work / "esp_log.h").write_text(
+            "#define ESP_LOG_WARN 2\n"
+            "#define ESP_LOGE(tag, ...) ((void)(tag), record_error(__VA_ARGS__))\n")
+        (self.work / "esp_timer.h").write_text("""
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_err.h"
+typedef void *esp_timer_handle_t;
+typedef struct {
+    void (*callback)(void *);
+    void *arg;
+    int dispatch_method;
+    const char *name;
+    bool skip_unhandled_events;
+} esp_timer_create_args_t;
+#define ESP_TIMER_TASK 0
+int64_t esp_timer_get_time(void);
+int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out);
+int esp_timer_start_periodic(esp_timer_handle_t timer, int64_t us);
+int esp_timer_delete(esp_timer_handle_t timer);
+""")
+        (self.work / "freertos").mkdir()
+        (self.work / "freertos/FreeRTOS.h").write_text("""
+#pragma once
+#include <stdint.h>
+#define pdTRUE 1
+#define pdPASS 1
+#define portMAX_DELAY UINT32_MAX
+""")
+        (self.work / "freertos/task.h").write_text("""
+#pragma once
+#include <stdint.h>
+typedef void *TaskHandle_t;
+typedef enum { eSetBits } eNotifyAction;
+int xTaskCreate(void (*entry)(void *), const char *name, unsigned stack,
+                void *arg, unsigned priority, TaskHandle_t *out);
+void vTaskDelete(TaskHandle_t task);
+int xTaskNotify(TaskHandle_t task, uint32_t value, eNotifyAction action);
+uint32_t ulTaskNotifyTake(int clear, uint32_t ticks);
+""")
+        self.compile_run(r"""
+#include <assert.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+static void record_error(const char *fmt, ...);
+#include "local_rule.c"
+
+static int errors, tasks, timers, starts, task_deletes, timer_deletes;
+static int task_fail, timer_fail, start_fail, delete_fail, task_object, timer_object;
+static uint32_t notification;
+static void (*entry)(void *);
+static esp_timer_create_args_t timer_args;
+static int64_t clock_us;
+static int waits, attempts;
+static uint64_t attempted[4];
+static jmp_buf finished;
+
+int64_t esp_timer_get_time(void) { return clock_us; }
+int xTaskCreate(void (*fn)(void *), const char *name, unsigned stack,
+                void *arg, unsigned priority, TaskHandle_t *out) {
+    tasks++; assert(!strcmp(name, "local_rule") && stack == 3072 && !arg && priority == 5);
+    if (task_fail) return 0;
+    entry = fn; *out = &task_object; return pdPASS;
+}
+void vTaskDelete(TaskHandle_t task) {
+    assert(task == &task_object); task_deletes++;
+}
+int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {
+    timers++; assert(args->dispatch_method == ESP_TIMER_TASK && args->skip_unhandled_events);
+    assert(args->arg == &task_object);
+    if (timer_fail) return -1;
+    timer_args = *args; *out = &timer_object; return ESP_OK;
+}
+int esp_timer_start_periodic(esp_timer_handle_t timer, int64_t us) {
+    starts++; assert(timer == &timer_object && us == 1000000);
+    return start_fail ? -1 : ESP_OK;
+}
+int esp_timer_delete(esp_timer_handle_t timer) {
+    timer_deletes++; assert(timer == &timer_object); return delete_fail ? -1 : ESP_OK;
+}
+int xTaskNotify(TaskHandle_t task, uint32_t value, eNotifyAction action) {
+    assert(task == &task_object && value == 1 && action == eSetBits);
+    notification |= value; return pdPASS;
+}
+static void notify_many(void) {
+    const int before = attempts;
+    for (int i = 0; i < 100; i++) timer_args.callback(timer_args.arg);
+    assert(notification == 1 && attempts == before);
+}
+uint32_t ulTaskNotifyTake(int clear, uint32_t ticks) {
+    assert(clear == pdTRUE && ticks == portMAX_DELAY);
+    const int64_t times[] = {
+        7 * MINUTE_US + 59 * NOTIFY_US, 8 * MINUTE_US, -1,
+        11 * MINUTE_US + 20 * NOTIFY_US, 12 * MINUTE_US, 12 * MINUTE_US + NOTIFY_US
+    };
+    if (waits == (int)(sizeof(times) / sizeof(times[0]))) longjmp(finished, 1);
+    const int64_t now = times[waits++];
+    if (now >= 0) { clock_us = now; notify_many(); }
+    assert(notification == 1); notification = 0; return 1;
+}
+static void record_error(const char *fmt, ...) {
+    errors++;
+    if (!strstr(fmt, "round1 body not connected")) return;
+    assert(attempts < 4); attempted[attempts++] = s_last_minute;
+    if (attempts == 1) {
+        /* 用通知模拟worker执行期间跨过三分钟；回调不得调用执行体。 */
+        for (int minute = 9; minute <= 11; minute++) {
+            clock_us = minute * MINUTE_US + 10 * NOTIFY_US;
+            notify_many();
+        }
+    }
+}
+static void reset(void) {
+    s_worker = NULL; s_timer = NULL;
+    errors = tasks = timers = starts = task_deletes = timer_deletes = 0;
+    task_fail = timer_fail = start_fail = delete_fail = 0;
+    notification = 0; waits = attempts = 0; clock_us = 7 * MINUTE_US + 58 * NOTIFY_US;
+}
+int main(void) {
+    const char *valid[] = {"* *", "0 0", "59 23", "* 23", "59 *", " 007\t08 "};
+    const int minutes[] = {-1, 0, 59, -1, 59, 7}, hours[] = {-1, 0, 23, 23, -1, 8};
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        int m = 99, h = 99;
+        assert(cron_parse(valid[i], &m, &h) && m == minutes[i] && h == hours[i]);
+    }
+    const char *invalid[] = {NULL, "", "*", "** *", "* **", "60 *", "* 24",
+        "-1 0", "+1 0", "1.0 0", "*/2 *", "1,2 *", "1-2 *", "* * *",
+        "* *\n", "1\n2", "9999999999999999999999 0"};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        int m = 99, h = 99;
+        assert(!cron_parse(invalid[i], &m, &h) && m == 99 && h == 99);
+    }
+    assert(cron_parse("0 0", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 1438;
+    assert(!minute_due(1439) && minute_due(1440) && !minute_due(1440));
+    assert(cron_parse("59 23", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 1438; assert(minute_due(1439) && !minute_due(1440));
+    assert(cron_parse("* 23", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 1378;
+    assert(!minute_due(1379) && minute_due(1380) && minute_due(1439) && !minute_due(1440));
+    assert(cron_parse("0 *", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 58;
+    assert(!minute_due(59) && minute_due(60) && !minute_due(61));
+    assert(cron_parse("* *", &s_cron_minute, &s_cron_hour));
+    s_last_minute = 7;
+    assert(!minute_due(7) && !minute_due(6) && minute_due(8) && !minute_due(8));
+    assert(minute_due(UINT64_C(1) << 32) && !minute_due(UINT64_C(1) << 32));
+
+    reset(); task_fail = 1;
+    assert(local_rule_start() != 0 && errors == 1 && !timers && !s_worker && !s_timer);
+    reset(); timer_fail = 1;
+    assert(local_rule_start() != 0 && errors == 1 && task_deletes == 1);
+    assert(!starts && !timer_deletes && !s_worker && !s_timer);
+    reset(); start_fail = 1;
+    assert(local_rule_start() != 0 && errors == 1 && task_deletes == 1 && timer_deletes == 1);
+    assert(!s_worker && !s_timer);
+    reset(); start_fail = delete_fail = 1;
+    assert(local_rule_start() != 0 && errors == 2 && task_deletes == 1 && timer_deletes == 1);
+    assert(!s_worker && s_timer == &timer_object);
+    assert(local_rule_start() != 0 && tasks == 1 && timers == 1);
+
+    reset(); assert(local_rule_start() == 0 && s_last_minute == 7);
+    assert(local_rule_start() != 0 && tasks == 1 && timers == 1);
+    errors = 0;
+    if (setjmp(finished) == 0) entry(NULL);
+    assert(attempts == 3 && errors == 3);
+    assert(attempted[0] == 8 && attempted[1] == 11 && attempted[2] == 12);
+    assert(tasks == 1 && !task_deletes && !timer_deletes && !notification);
+    puts("actual local rule: cron, next minute, dedup, coalesced catchup, failures PASS");
+}
+""")
 
     def test_actual_readonly_store_candidates(self):
         (self.work / "esp_err.h").write_text(ERR_HEADER)
@@ -925,7 +1134,7 @@ int main(void) {
         app_main();
         assert(gpio_calls == 3 && adc_units == 1 && adc_channels == 1);
         assert(monitor_calls == 1 && usb_timer.active && activities == 0);
-        assert(epd_calls == 0 && frame_calls == 0 && card_calls == 0);
+        assert(epd_calls == 0 && frame_calls == 0 && card_calls == 0 && rule_calls == 0);
         if (pending) {
             assert(!power_self_locked() && lock_level == 0 && key_timer.active);
             poll_usb(); assert(reads == 0);
