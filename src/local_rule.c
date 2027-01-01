@@ -81,7 +81,7 @@ static int execute_rule(void)
     uint8_t valid = 0;
     /* 每次有限重扫复用只读原CRC/洞映射及已有mutex，不调用自愈写入的store_init。
        本入口及首图之后没有图库写消费者，扫描结束先释放store锁，再取frame锁。 */
-    const store_boot_result_t found = store_boot_discover(&valid);
+    const store_boot_result_t found = store_rotate_discover(&valid);
     if (found == STORE_BOOT_ERROR) return ESP_FAIL;
     if (found == STORE_BOOT_EMPTY || !valid) return ESP_ERR_NOT_FOUND;
 

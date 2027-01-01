@@ -77,6 +77,9 @@ typedef enum {
    错误时清空输出且返回ERROR，不把局部扫描结果当成成功。启动不启用写消费者。 */
 store_boot_result_t store_boot_discover(uint8_t *valid);
 
+/* P03只读候选另允许552x768，完整原CRC/逻辑物理映射与启动入口相同。 */
+store_boot_result_t store_rotate_discover(uint8_t *valid);
+
 /* 可用槽位数；0 = 分区不存在，轮播功能不可用。 */
 int store_slots(void);
 

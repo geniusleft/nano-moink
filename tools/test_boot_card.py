@@ -609,7 +609,7 @@ uint32_t ulTaskNotifyTake(int clear, uint32_t ticks) {
     if (waits == 3 && recover_after_busy) display_result = 0;
     assert(notification == 1); notification = 0; return 1;
 }
-store_boot_result_t store_boot_discover(uint8_t *valid) {
+store_boot_result_t store_rotate_discover(uint8_t *valid) {
     discoveries++; *valid = candidate_bits; return discovery_result;
 }
 int frame_display_rotate_slot(int slot) {
@@ -785,6 +785,17 @@ void xSemaphoreGive(SemaphoreHandle_t lock);
                                           768, 552, len(alternate_payload),
                                           binascii.crc_hqx(alternate_payload, 0xFFFF), 0)
                               + alternate_payload)
+        portrait_payload = bytearray(105984)
+        for y in range(768):
+            for x in range(552):
+                dx, dy = 767 - y, x
+                color = (payload[dy * 192 + dx // 4] >> (6 - dx % 4 * 2)) & 3
+                portrait_payload[y * 138 + x // 4] |= color << (6 - x % 4 * 2)
+        portrait = self.work / "stored-portrait.bin"
+        portrait.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
+                                         552, 768, len(portrait_payload),
+                                         binascii.crc_hqx(portrait_payload, 0xFFFF), 0)
+                             + portrait_payload)
         code = r"""
 #include <assert.h>
 #include <stdio.h>
@@ -796,7 +807,7 @@ void xSemaphoreGive(SemaphoreHandle_t lock);
 static int errors, warns, absent, open_error, count_error, alive_error;
 static int creates, takes, gives, held, opens, closes, reads, read_fail, mutex_fail, lock_fail;
 static uint8_t count_value, alive_value;
-static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000], alternate[106000];
+static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000], alternate[106000], portrait[106000];
 static esp_partition_t part;
 static int mutex_object, frame_lock;
 static void *active_lock;
@@ -869,13 +880,16 @@ static void check(store_boot_result_t expected, uint8_t bits) {
     assert(!memcmp(flash, before, sizeof(flash)));
 }
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 4);
     FILE *f = fopen(argv[1], "rb");
     assert(f && fread(fixture, 1, sizeof(fixture), f) == sizeof(fixture));
     assert(fclose(f) == 0);
     f = fopen(argv[2], "rb");
     assert(f && fread(alternate, 1, sizeof(alternate), f) == sizeof(alternate));
     assert(fclose(f) == 0 && memcmp(fixture + 16, alternate + 16, 105984));
+    f = fopen(argv[3], "rb");
+    assert(f && fread(portrait, 1, sizeof(portrait), f) == sizeof(portrait));
+    assert(fclose(f) == 0);
     reset(); check(STORE_BOOT_READY, 1); assert(reads == 105 && errors == 0 && warns == 0);
     assert(store_slot_phys(0) == 0 && store_slot_phys(1) == -1);
     for (int repeat = 0; repeat < 3; repeat++) check(STORE_BOOT_READY, 1);
@@ -934,7 +948,7 @@ int main(int argc, char **argv) {
         # Exercise the real execution -> store/CRC -> frame/mmap path in the same
         # flash harness; only SDK primitives and the physical panel are mocked.
         frame = (SRC / "frame.c").read_text()
-        display = frame[frame.index("static int frame_display_slot_common("):]
+        display = '#include <stdlib.h>\n' + frame[frame.index("static int frame_display_slot_common("):]
         rule = (SRC / "local_rule.c").read_text()
         execute = rule[rule.index("static bool minute_due("):
                        rule.index("static void worker(void *arg)")]
@@ -950,6 +964,14 @@ static int s_cursor, maps, unmaps, displays, sleeps, display_fail, sleep_fail;
 static int s_cron_minute = -1, s_cron_hour = -1;
 static uint64_t s_last_minute;
 static bool distinct_images;
+static bool portrait_display;
+static int alloc_fail, allocations, frees;
+static void *rotate_alloc(size_t n) {
+    assert(n == 105984); allocations++; return alloc_fail ? NULL : malloc(n);
+}
+static void rotate_free(void *p) { if (p) frees++; free(p); }
+#define malloc rotate_alloc
+#define free rotate_free
 static const uint8_t *mapped_source;
 static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
     return w == 768 && h == 552 && len == 105984;
@@ -967,7 +989,7 @@ static void esp_partition_munmap(unsigned handle) {
     assert(held && handle == 123); unmaps++;
 }
 static int epd_display_2bpp_wh(const uint8_t *p, uint16_t w, uint16_t h) {
-    assert(held && p == mapped_source && w == 768 && h == 552);
+    assert(held && (portrait_display ? p != mapped_source : p == mapped_source) && w == 768 && h == 552);
     const uint8_t *expected = distinct_images && p == flash + 7 * STORE_SLOT_SZ + 16
                               ? alternate + 16 : fixture + 16;
     assert(!memcmp(p, expected, 105984));
@@ -1059,16 +1081,49 @@ static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_fa
     assert(maps == unmaps && takes == gives && creates == 1 && !held && !active_lock);
     assert(!memcmp(flash, before, sizeof(flash)));
     puts("P03 distinct original images: full pixels, minutes/wrap, failure and CRC exclusion PASS");
+    reset(); distinct_images = false; portrait_display = true;
+    alive_value = 0x80; count_value = 1; s_cursor = -1; s_last_minute = 30;
+    maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+    memcpy(flash + 7 * STORE_SLOT_SZ, portrait, sizeof(portrait));
+    memcpy(before, flash, sizeof(flash));
+    check(STORE_BOOT_EMPTY, 0); /* P02首图仍拒绝竖帧，不改变原格式门。 */
+    uint8_t valid;
+    assert(store_rotate_discover(&valid) == STORE_BOOT_READY && valid == 1);
+    assert(minute_due(31) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 1 && sleeps == 1 && allocations == 1 && frees == 1);
+    s_cursor = -1; alloc_fail = 1;
+    assert(minute_due(32) && execute_rule() == ESP_FAIL && s_cursor == -1);
+    assert(displays == 1 && sleeps == 1 && allocations == 2 && frees == 1);
+    assert(!minute_due(32));
+    alloc_fail = 0; display_fail = -1;
+    assert(minute_due(33) && execute_rule() == ESP_FAIL && s_cursor == -1);
+    assert(displays == 2 && sleeps == 1 && allocations == 3 && frees == 2);
+    display_fail = 0;
+    assert(minute_due(34) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 3 && sleeps == 2 && allocations == 4 && frees == 3);
+    s_cursor = -1; sleep_fail = -1;
+    assert(minute_due(35) && execute_rule() == ESP_FAIL && s_cursor == -1);
+    assert(displays == 4 && sleeps == 3 && allocations == 5 && frees == 4);
+    sleep_fail = 0;
+    assert(minute_due(36) && execute_rule() == ESP_OK && s_cursor == 0);
+    assert(displays == 5 && sleeps == 4 && allocations == 6 && frees == 5);
+    assert(maps == unmaps && takes == gives && !held && !memcmp(flash, before, sizeof(flash)));
+    flash[7 * STORE_SLOT_SZ + 105999] ^= 1;
+    assert(store_rotate_discover(&valid) == STORE_BOOT_EMPTY && valid == 0);
+    memcpy(flash + 7 * STORE_SLOT_SZ, portrait, sizeof(portrait));
+    flash[7 * STORE_SLOT_SZ + 5] ^= 1; /* 553x768仍拒绝，不扩大到任意尺寸。 */
+    assert(store_rotate_discover(&valid) == STORE_BOOT_EMPTY && valid == 0);
+    puts("P03 portrait: full clockwise pixels, original CRC, allocation/failure cleanup and P02 gate PASS");
     puts("actual rotate -> readonly store/CRC/holes -> original frame/panel, cursor and failures PASS");
 """
         code = code.replace('#include "store.c"',
                             '#include "store.c"\n' + display_mocks + display + execute)
         code = code.replace('    puts("real store:', integrated_cases + '    puts("real store:')
-        self.compile_run(code, args=(fixture, alternate))
+        self.compile_run(code, args=(fixture, alternate, portrait))
 
     def test_actual_stored_display_failure_phase(self):
         frame = (SRC / "frame.c").read_text()
-        display = frame[frame.index("static int frame_display_slot_common("):]
+        display = '#include <stdlib.h>\n' + frame[frame.index("static int frame_display_slot_common("):]
         mocks = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -1621,7 +1676,7 @@ int spi_bus_free(int host);
         frame = (SRC / "frame.c").read_text()
         commit = frame[frame.index("int frame_blob_commit_display_started("):
                        frame.index("/* ---------------- 生命周期")]
-        display = frame[frame.index("static int frame_display_slot_common("):]
+        display = '#include <stdlib.h>\n' + frame[frame.index("static int frame_display_slot_common("):]
         rule = (SRC / "local_rule.c").read_text()
         gate_and_execute = rule[rule.index("static bool minute_due("):
                                 rule.index("static void worker(void *arg)")]
@@ -1932,7 +1987,7 @@ static esp_partition_t rotate_partition = {8 * STORE_SLOT_SZ};
 static int s_cursor, s_cron_minute = -1, s_cron_hour = -1;
 static uint64_t s_last_minute;
 static bool rotate_locked;
-static store_boot_result_t store_boot_discover(uint8_t *valid) {
+static store_boot_result_t store_rotate_discover(uint8_t *valid) {
     assert(!rotate_locked); *valid = 3; return STORE_BOOT_READY;
 }
 static const esp_partition_t *store_part(void) { return &rotate_partition; }
