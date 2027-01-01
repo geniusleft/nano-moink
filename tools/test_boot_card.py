@@ -427,6 +427,8 @@ static int row_fail, rows, reset_count;
 static int gpio_configs, gpio_fail_at, level_sets, level_fail_at;
 static int bus_error, device_error, free_error, bus_calls, device_calls, free_calls;
 static int rst_fail_level = -1, rst_calls;
+static int gate_pin = -1, gate_level, gate_calls, release_calls, spi_calls;
+static int release_error, gate_cmd = -1;
 static int64_t clock_us;
 static uint8_t blob[106000];
 static uint16_t s_fw, s_fh;
@@ -446,6 +448,12 @@ int gpio_set_level(int pin, int level) {
         rst_calls++;
         if (level == rst_fail_level) return -1;
     }
+    if (pin == 7 && level == 1) {
+        release_calls++;
+        if (release_error && (gate_cmd < 0 || current_cmd == gate_cmd)) return release_error;
+    }
+    if (pin == gate_pin && level == gate_level &&
+        (gate_cmd < 0 || current_cmd == gate_cmd)) { gate_calls++; return -7; }
     if (pin == 1) dc = level;
     if (pin == 7) cs = level;
     if (pin == 3 && level == 0) {
@@ -473,6 +481,7 @@ int spi_bus_add_device(int host, const spi_device_interface_config_t *config, sp
 int spi_bus_free(int host) { assert(host == SPI2_HOST); free_calls++; return free_error; }
 int spi_device_polling_transmit(spi_device_handle_t handle, spi_transaction_t *t) {
     (void)handle;
+    spi_calls++;
     assert(cs == 0);
     if (dc == 0) {
         assert(t->length == 8);
@@ -503,6 +512,8 @@ static void reset_test(void) {
     gpio_configs = gpio_fail_at = level_sets = level_fail_at = 0;
     bus_error = device_error = free_error = bus_calls = device_calls = free_calls = 0;
     rst_fail_level = -1; rst_calls = 0;
+    gate_pin = -1; gate_level = gate_calls = release_calls = spi_calls = release_error = 0;
+    gate_cmd = -1;
 }
 """
         cases = r"""
@@ -532,9 +543,47 @@ int main(void) {
     assert(gpio_configs == 2 && level_sets == 3 && bus_calls == 1);
     assert(device_calls == 1 && free_calls == 0);
     puts("real EPD init: 8 GPIO/SPI failure cases + success PASS");
+    uint8_t command_data = 0x00;
+    const int gates[][2] = {{1, 0}, {7, 0}, {1, 1}};
+    for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+        reset_test(); gate_pin = gates[i][0]; gate_level = gates[i][1];
+        assert(epd_cmd(0x02, &command_data, 1) == -7);
+        assert(gate_calls == 1 && release_calls == 1 && cs == 1);
+        assert(spi_calls == (i == 2 ? 1 : 0));
+        reset_test(); gate_pin = gates[i][0]; gate_level = gates[i][1]; release_error = -8;
+        assert(epd_cmd(0x02, &command_data, 1) == -7);
+        assert(gate_calls == 1 && release_calls == 1);
+    }
+    reset_test(); release_error = -8;
+    assert(epd_cmd(0x02, &command_data, 1) == -8);
+    assert(spi_calls == 2 && release_calls == 1);
+    reset_test();
+    assert(epd_cmd(0x02, &command_data, 1) == 0);
+    assert(spi_calls == 2 && release_calls == 1 && cs == 1);
+    puts("real command GPIO: 7 failure paths + success, first error retained PASS");
     int cases = 0;
     for (int panel = 0; panel <= 1; panel++) {
         assert(epd_set_panel(panel) == 0);
+        for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+            reset_test(); gate_pin = gates[i][0]; gate_level = gates[i][1];
+            assert_frame_failure();
+            assert(gate_calls == 3 && rows == 0 && cmd_counts[0x12] == 0);
+        }
+        reset_test(); release_error = -8;
+        assert(frame_blob_commit_display(768, 552) != 0);
+        assert(unmaps == 1 && releases == 1 && rows == 0 && cmd_counts[0x12] == 0);
+        const int finishing_commands[] = {0x02, 0x07};
+        for (unsigned i = 0; i < sizeof(finishing_commands) / sizeof(finishing_commands[0]); i++) {
+            for (int release = 0; release <= 1; release++) {
+                reset_test(); gate_cmd = finishing_commands[i];
+                if (release) release_error = -8;
+                else { gate_pin = 1; gate_level = 1; }
+                assert(frame_blob_commit_display(768, 552) != 0);
+                assert(unmaps == 1 && releases == 1);
+                assert(cmd_counts[0x12] == 1 && cmd_counts[0x02] == 1);
+                assert(cmd_counts[0x07] == (gate_cmd == 0x07));
+            }
+        }
         for (int level = 0; level <= 1; level++) {
             reset_test(); rst_fail_level = level;
             assert(epd_panel_init() != 0 && rst_calls == level + 1);
@@ -633,6 +682,7 @@ int main(void) {
         assert(cmd_counts[0xAA] == 0 && rows == 0);
     }
     puts("real RST: 10 A0/A1 reset failure paths, no command/refresh PASS");
+    puts("real command GPIO/frame: 8 early failures + 8 finishing failures PASS");
     printf("real driver/SPI: %d command/data/BUSY cases + A1 init BUSY PASS\n", cases);
 }
 """

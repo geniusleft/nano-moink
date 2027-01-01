@@ -154,15 +154,19 @@ static esp_err_t spi_tx(const uint8_t *data, size_t len)
 /* 命令字节（DC 低），可选数据字节（DC 高），CS 手动。 */
 static esp_err_t epd_cmd(uint8_t cmd, const uint8_t *data, size_t len)
 {
-    esp_err_t err;
-    gpio_set_level(s_pin_dc, 0);
-    gpio_set_level(s_pin_cs, 0);
-    err = spi_tx(&cmd, 1);
+    esp_err_t err = gpio_set_level(s_pin_dc, 0);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 0);
+    if (err == ESP_OK) err = spi_tx(&cmd, 1);
     if (err == ESP_OK && len > 0) {
-        gpio_set_level(s_pin_dc, 1);
-        err = spi_tx(data, len);
+        err = gpio_set_level(s_pin_dc, 1);
+        if (err == ESP_OK) err = spi_tx(data, len);
     }
-    gpio_set_level(s_pin_cs, 1);
+    /* 失败也尝试释放CS；清理错误单独报告，不能覆盖最早的事务失败。 */
+    esp_err_t release_err = gpio_set_level(s_pin_cs, 1);
+    if (release_err != ESP_OK)
+        ESP_LOGE(TAG, "command 0x%02X CS release failed: %s",
+                 (unsigned)cmd, esp_err_to_name(release_err));
+    if (err == ESP_OK) err = release_err;
     if (err != ESP_OK)
         ESP_LOGE(TAG, "command 0x%02X failed: %s", (unsigned)cmd, esp_err_to_name(err));
     return err;
