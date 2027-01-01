@@ -1,31 +1,18 @@
 /*
  * 墨印 · MoInk — 固件主装配（R 系列，重构版）
  *
- * 职责一句话：固件只做「热点 / 可选 STA 联网 / 接收 / 刷图 / 休眠 / 唤醒 / OTA」，
+ * 职责一句话：保留已有 STA、图片显示及电源底座；AP、旧 Web、应用 OTA 已退出。
  * 画面全部由页面在浏览器里合成。没有固件端图像处理、没有拉图、没有云端协议。
  *
  * 模块分工：
  *   epd_drv   屏驱动（A0/A1；引脚 R1.2.2 起运行时可配）
  *   settings  持久化：面板 / 翻转 / GPIO 引脚 / 休眠 / 唤醒 / 热点凭据 / 上游 WiFi 列表
- *   netif_ap  SoftAP（默认开放，SSID 默认 MoInk-XXXX）+ 可选 STA（R1.3.5）
- *   captive   DNS 劫持 + OS 探测劫持（连上即弹控制页）
+ *   netif_ap  共享 STA 初始化与连接任务（AP / 门户 / NAPT 已退出）
  *   frame     帧接收（16B 头 + CRC16 校验）+ 显示触发
- *   power     电池 ADC / 深睡 / 唤醒源 / 空闲休眠
- *   ota_web   OTA 双槽升级入口（R1.4.0 起只管固件，页面随固件走）
+ *   power     电池 ADC / 自锁安全 / 历史唤醒源（主控深睡与旧主动重启已退出）
  *
- * 路由：
- *   GET  /                控制页（内嵌 gzip，R1.4.0 起唯一来源）
- *   GET  /api/info        状态（版本 / 接口 / 面板 / 堆 / 电量 / 客户端数 / 联网）
- *   GET/POST /api/settings 读写设置
- *   GET/POST /api/net     上游 WiFi 列表与热点转发状态（R1.3.5）
- *   GET  /api/scan        扫描附近 WiFi（配网用，阻塞 1~2 s）
- *   GET/POST /api/remote  远程图槽状态 / 立即同步 / 探测清单（R1.4.0）
- *   POST /api/frame       传图
- *   POST /api/upload      ★唯一升级入口（只收 .bin 固件）
- *   GET  /api/ptest       局部黑白快刷自检（R1.4.2，调试用）
- *   POST /api/clear       残影清理
- *   POST /api/reboot      重启设备（GPIO 设置改后由页面调用）
- *   POST /api/factory     恢复出厂
+ * 旧 Web 监听、路由装配及内嵌页面已退出。
+ * 旧 handler 暂留源码，保留其与显示任务的共享实现；不再注册为 HTTP 入口。
  */
 #include <string.h>
 #include <stdlib.h>
@@ -55,23 +42,17 @@
 #include "netdata.h"
 #include "screen.h"
 #include "netif_ap.h"
-#include "captive.h"
 #include "frame.h"
 #include "power.h"
 #include "status_led.h"
-#include "ota_web.h"
 #include "store.h"
 #include "net_fetch.h"
 
-#include "index_html.h"     /* 由 tools/make_index_header.py 固化，改页必重跑 */
 #include "diag.h"           /* 临时诊断（MOINK_DIAG），定位完置 0 */
 
 static const char *TAG = "main";
 
-#define HOLD_RESET_S    20         /* 长按恢复出厂（R1.3.2：5 s -> 20 s） */
-#define HTTPD_STACK     8192       /* R1.3.1：轮播 list 组装 base64 需要更大栈 */
-#define HTTPD_MAX_URI   32         /* R1.3.1：16 条业务路由 + OTA + captive 兜底约 19 个，
-                                       默认 8 会满（ESP_ERR_HTTPD_HANDLERS_FULL → abort 循环） */
+#define HOLD_RESET_S    20         /* 旧长按动作识别阈值；恢复出厂/重启已停用 */
 
 /* ---------------- 按键识别参数（R1.3.2） ----------------
    BTN_SAMPLE_MS 采样周期；BTN_DEBOUNCE_N 次一致才认电平变化（60 ms 消抖）。
@@ -232,34 +213,6 @@ void diag_req(const char *uri)
     (void)uri;
 #endif
 }
-
-static esp_err_t page_handler(httpd_req_t *req)
-{
-    diag_req("GET /");
-    power_activity();
-
-    /* R1.4.0：页面只有内嵌这一份（web 分区已从分区表删除）。
-       浏览器缓存会让人误判「没生效」——必须禁缓存。 */
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-
-    /* 页面以 gzip 内嵌（238 KB -> ~55 KB）。手机浏览器都会发 Accept-Encoding: gzip；
-       真遇到不支持的客户端就明说，别发一堆它解不开的二进制。 */
-    char enc[64];
-    bool gz_ok = false;
-    if (httpd_req_get_hdr_value_str(req, "Accept-Encoding", enc, sizeof(enc)) == ESP_OK)
-        gz_ok = (strstr(enc, "gzip") != NULL);
-    if (!gz_ok) {
-        return httpd_resp_sendstr(req,
-            "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<p style='font:16px/1.7 -apple-system,sans-serif;padding:28px'>"
-            "此页面需要浏览器支持 gzip 压缩，请用手机自带浏览器或 Chrome / Safari 打开。");
-    }
-    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-    DIAG_E(TAG, "page gz %u B (raw %u)", index_html_gz_len, index_html_raw_len);
-    return httpd_resp_send(req, (const char *)index_html_gz, index_html_gz_len);
-}
-
 
 /* ---------------- /api/info ---------------- */
 
@@ -952,16 +905,6 @@ static esp_err_t screen_handler(httpd_req_t *req)
     return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t factory_handler(httpd_req_t *req)
-{
-    settings_factory_reset();
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "OK");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    power_restart();
-    return ESP_OK;
-}
-
 /* R1.3.0：清空轮播（只清元数据，不擦 flash，槽位留待下次写入覆盖）。 */
 static esp_err_t clear_carousel_handler(httpd_req_t *req)
 {
@@ -1236,111 +1179,6 @@ static esp_err_t carousel_show_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "OK");
 }
 
-/* R1.2.2：改 GPIO 后由页面调用 —— SPI 总线与 ADC 通道只能在启动时按引脚
-   初始化，因此引脚生效的唯一途径是重启。先应答再重启，避免页面收不到 200。 */
-static esp_err_t reboot_handler(httpd_req_t *req)
-{
-    power_activity();
-    httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "OK rebooting");
-    ESP_LOGW(TAG, "reboot requested by page");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    power_restart();
-    return ESP_OK;
-}
-
-/* ---------------- CORS 预检（离线客户端走 file://） ---------------- */
-
-static esp_err_t options_handler(httpd_req_t *req)
-{
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
-    httpd_resp_send(req, NULL, 0);
-    return ESP_OK;
-}
-
-/* ---------------- HTTP 服务器 ---------------- */
-
-static httpd_handle_t start_server(void)
-{
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    /* 默认是精确匹配，OPTIONS * 通配路由永远不触发 → 跨源预检 404 →
-       离线/本地页面的上传被浏览器拦截。启用通配匹配后预检正常。 */
-    cfg.uri_match_fn = httpd_uri_match_wildcard;
-    cfg.stack_size = HTTPD_STACK;
-    cfg.max_uri_handlers = HTTPD_MAX_URI;
-    /* ★ 容量账（R1.4.2 重算）：帧数据改流式后 post-net 堆约 180 KB（改前 71 KB）。
-       每条 TCP 按 (TCP_SND_BUF + TCP_WND) = 11.5 KB 计（5760 + 5760），
-       10 条满配约 115 KB —— 但这是「10 条同时满载」的上界，实际只有上传那 1 条会跑满，
-       其余只是空闲长连接（keep-alive 5 s 自动关）。
-       为什么要 10：一部手机开页面 + 若干 XHR + 心跳会占 3~4 条，8 条时第二部手机
-       只能靠 lru_purge 抢别人正在用的 socket，表现就是「连不上」。
-       LWIP_MAX_SOCKETS=16，留 ~6 条给 DNS / 远程抓图 / NAPT，仍有余量。 */
-    cfg.max_open_sockets = 10;
-    cfg.lru_purge_enable = true;
-    cfg.recv_wait_timeout = 10;
-    cfg.send_wait_timeout = 10;
-    /* ★ 「刷新几次就打不开」的治本项：浏览器每开一次页面会新建 4~6 条连接，
-       每条关闭后还要在 TIME_WAIT 挂 2xMSL，PCB 一旦堆到 LWIP_MAX_ACTIVE_TCP
-       就再也建不了新连接。开长连接复用后，一次加载只建 2~3 条，idle 5 s 到点自关。 */
-    cfg.keep_alive_enable = true;
-    cfg.keep_alive_idle = 5;
-    cfg.keep_alive_interval = 3;
-    cfg.keep_alive_count = 2;
-
-    httpd_handle_t server = NULL;
-    if (httpd_start(&server, &cfg) != ESP_OK) {
-        ESP_LOGE(TAG, "httpd_start failed");
-        return NULL;
-    }
-
-    httpd_uri_t routes[] = {
-        { .uri = "/",               .method = HTTP_GET,    .handler = page_handler,         .user_ctx = NULL },
-        { .uri = "/api/ptest",      .method = HTTP_GET,    .handler = ptest_handler,        .user_ctx = NULL },
-        { .uri = "/api/time",        .method = HTTP_GET,    .handler = time_handler,         .user_ctx = NULL },
-        { .uri = "/api/time",        .method = HTTP_POST,   .handler = time_handler,         .user_ctx = NULL },
-        { .uri = "/api/weather",     .method = HTTP_GET,    .handler = weather_handler,      .user_ctx = NULL },
-        { .uri = "/api/screen",      .method = HTTP_GET,    .handler = screen_handler,       .user_ctx = NULL },
-        { .uri = "/api/screen",      .method = HTTP_POST,   .handler = screen_handler,       .user_ctx = NULL },
-        { .uri = "/api/info",       .method = HTTP_GET,    .handler = info_handler,         .user_ctx = NULL },
-        { .uri = "/api/settings",   .method = HTTP_GET,    .handler = settings_get_handler, .user_ctx = NULL },
-        { .uri = "/api/settings",   .method = HTTP_POST,   .handler = settings_post_handler,.user_ctx = NULL },
-        { .uri = "/api/net",        .method = HTTP_GET,    .handler = net_get_handler,      .user_ctx = NULL },
-        { .uri = "/api/net",        .method = HTTP_POST,   .handler = net_post_handler,     .user_ctx = NULL },
-        { .uri = "/api/scan",       .method = HTTP_GET,    .handler = scan_get_handler,     .user_ctx = NULL },
-        { .uri = "/api/remote",     .method = HTTP_GET,    .handler = remote_get_handler,   .user_ctx = NULL },
-        { .uri = "/api/remote",     .method = HTTP_POST,   .handler = remote_post_handler,  .user_ctx = NULL },
-        { .uri = "/api/frame",      .method = HTTP_POST,   .handler = frame_upload_handler, .user_ctx = NULL },
-        { .uri = "/api/carousel/clear", .method = HTTP_POST, .handler = clear_carousel_handler, .user_ctx = NULL },
-        { .uri = "/api/carousel/list",  .method = HTTP_GET,  .handler = carousel_list_handler,  .user_ctx = NULL },
-        { .uri = "/api/carousel/delete",.method = HTTP_POST, .handler = carousel_delete_handler,.user_ctx = NULL },
-        { .uri = "/api/carousel/full",  .method = HTTP_GET,  .handler = carousel_full_handler,  .user_ctx = NULL },
-        { .uri = "/api/carousel/show",  .method = HTTP_POST, .handler = carousel_show_handler,  .user_ctx = NULL },
-        { .uri = "/api/clear",      .method = HTTP_POST,   .handler = clear_handler,        .user_ctx = NULL },
-        { .uri = "/api/reboot",     .method = HTTP_POST,   .handler = reboot_handler,       .user_ctx = NULL },
-        { .uri = "/api/factory",    .method = HTTP_POST,   .handler = factory_handler,      .user_ctx = NULL },
-        { .uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = captive_apple_landing, .user_ctx = NULL },
-        { .uri = "/library/test/success.html", .method = HTTP_GET, .handler = captive_apple_landing, .user_ctx = NULL },
-        { .uri = "*",               .method = HTTP_OPTIONS,.handler = options_handler,      .user_ctx = NULL },
-    };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-        if (httpd_register_uri_handler(server, &routes[i]) != ESP_OK) {
-            ESP_LOGE(TAG, "register %s %d failed", routes[i].uri, routes[i].method);
-        }
-    }
-
-    ota_web_register(server);
-
-    /* 必须在所有业务路由之后注册：OS 探测路径此前直接 404，根本进不了首页。
-       兜底 GET 同时覆盖带查询参数的探测与厂商自定义路径。 */
-    const httpd_uri_t captive = {
-        .uri = "/*", .method = HTTP_GET, .handler = captive_redirect, .user_ctx = NULL,
-    };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &captive));
-    return server;
-}
-
 /* ---------------- 任务 ---------------- */
 
 static void frame_task(void *arg)
@@ -1372,36 +1210,6 @@ static void diag_hb_task(void *arg)
     }
 }
 #endif
-
-static void idle_monitor_task(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!power_should_sleep()) continue;
-
-        const moink_settings_t *st = settings_get();
-        /* R1.3.6：老排线在电池供电下禁止休眠。
-           深睡期间插 USB，芯片没有能力发现（C3 的 ULP 访问不到 SAR ADC），
-           而 GPIO2 被 hold 在高电平、MOS 一直导通 ⇒ 5 V 会持续倒灌电池。
-           既然不能安全休眠，就按「关机」处理：释放自锁断电。
-           USB 供电（未自锁）时不拦 —— 此时电池已隔离，睡下去也安全。
-           新排线（CH213K 反向阻断）不受此限。 */
-#if MOINK_FPC_OLD
-        /* FPC 老排线：电池供电下禁止休眠（休眠中插 USB 无法发现倒灌）→ 按关机处理 */
-        bool no_sleep = power_self_locked();
-#else
-        bool no_sleep = false;
-#endif
-
-        /* 超时动作：有自锁硬件可选关机（释放自锁断电）；无自锁硬件恒为休眠。
-           两条路径都不返回。 */
-        if (st->timeout_action == SETT_ACTION_OFF || no_sleep) {
-            power_self_lock_off();
-        }
-        power_enter_deep_sleep();
-    }
-}
 
 /* R1.3.0 轮播：切到第 slot 张（读 store 槽并整屏显示）。越界或空槽时无动作。
    R1.3.2：只在 display_task 里调用，与按键采样彻底解耦。
@@ -1472,12 +1280,6 @@ static void display_task(void *arg)
             break;
         }
         power_activity();
-        /* R1.4.3-15：定时唤醒的自动切图完成 → 立即允许回睡。
-           必须放在 power_activity() 之后：activity 会重置空闲计时，
-           完成标记要在它后面拨满才有效；期间有 HTTP 请求会再次重置，
-           用户在线时不会被踢去睡觉。 */
-        if (m.ev == UI_EV_CAROUSEL_NEXT && s_wake_src == WAKE_SRC_TIMER)
-            power_auto_work_done();
     }
 }
 
@@ -1487,7 +1289,7 @@ static void display_task(void *arg)
    动作定义：
      单击  按下-松开，BTN_DOUBLE_MS 内没有第二击 → 只唤醒（重置空闲计时），不刷图
      双击  两次按下间隔 ≤ BTN_DOUBLE_MS        → 投 UI_EV_CAROUSEL_NEXT（切图）
-     长按  持续 HOLD_RESET_S 秒                 → 恢复出厂并重启
+     长按  持续 HOLD_RESET_S 秒                 → 记录旧动作已停用，不重置设置或重启
 
    唤醒语义：被按键唤醒时，那一击已经被「唤醒」这件事消耗掉。
      · 任务启动瞬间键已松开 —— 第一击完整发生在启动期，
@@ -1565,13 +1367,12 @@ static void button_task(void *arg)
             TickType_t held = now - t_down;
             if (!long_warned && held >= pdMS_TO_TICKS((HOLD_RESET_S - 3) * 1000)) {
                 long_warned = true;
-                ESP_LOGW(TAG, "keep holding %d s more to factory reset", 3);
+                ESP_LOGW(TAG, "long press factory-reset/restart action retired");
             }
             if (held >= pdMS_TO_TICKS(HOLD_RESET_S * 1000)) {
-                ESP_LOGW(TAG, "long press %d s: factory reset + reboot", HOLD_RESET_S);
-                settings_factory_reset();
-                vTaskDelay(pdMS_TO_TICKS(300));
-                power_restart();
+                /* 旧恢复出厂依赖深睡模拟重启；整条动作停用，避免先改设置再无法重启。 */
+                ESP_LOGE(TAG, "long press %d s: factory-reset/restart retired", HOLD_RESET_S);
+                st = ST_IDLE;   /* 持续按住只报告一次，松开后才重新识别下一击。 */
             }
         } else if (st == ST_WAIT_SECOND) {
             if ((now - t_release) >= pdMS_TO_TICKS(BTN_DOUBLE_MS)) {
@@ -1641,12 +1442,7 @@ void app_main(void)
         s_wake_src  = WAKE_SRC_POWER_ON;
         ESP_LOGI(TAG, "soft restart -> power-on wake");
     }
-    /* ★ 仅在「会休眠」时才启用自动唤醒档：power_restart() 用定时深睡唤醒模拟重启，
-       醒来 s_wake_src 恒为 TIMER。若 sleep_s==0（用户设定「不休眠」），auto_wake 会让
-       power_should_sleep() 套用 180s 窗口，软重启 3 分钟后把本应常在线的设备强制深睡。 */
-    power_set_auto_wake(s_wake_src == WAKE_SRC_TIMER && settings_get()->sleep_s != 0);
-    /* R1.4.3-17：按键唤醒只是看一眼 → 保留原定刷新的剩余档期，不把节奏推后。 */
-    if (s_wake_src == WAKE_SRC_BUTTON) power_keep_auto_schedule();
+    /* 主控深睡已退出，不再建立回睡窗口或跨深睡刷新档期。 */
     switch (s_wake_src) {
     case WAKE_SRC_BUTTON:
         ESP_LOGI(TAG, "wake src: button (GPIO%u)", settings_pins()->v[PIN_IDX_WAKE]);
@@ -1690,19 +1486,16 @@ void app_main(void)
              (unsigned)esp_get_minimum_free_heap_size());
 
     frame_init();
-    netif_ap_init();
-    /* R1.3.5：STA 连接任务独立跑，连不上只影响「能否上网」，不影响热点与本地功能。 */
+    netif_sta_init();
+    /* 只保留已有 STA 连接任务；不启动热点、门户 DNS 或 NAPT。 */
     netif_sta_start();
-    captive_dns_start();
 
     ESP_LOGE(TAG, "[heap] post-net free=%u largest=%u min=%u",
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
              (unsigned)esp_get_minimum_free_heap_size());
 
-    if (start_server() == NULL) {
-        ESP_LOGE(TAG, "HTTP server failed to start");
-    }
+    /* 旧 Web 不再启动监听；frame/显示任务继续保留。 */
 
     /* R1.4.3-21：开机等 STA 建链后取一次天气 —— 复用页面「取天气」那个任务，
        只多传一个等待时长。看板节奏开着时 screen_task 自己会取；按键唤醒不取。 */
@@ -1713,7 +1506,6 @@ void app_main(void)
     }
 
     xTaskCreate(frame_task, "frame", 4096, NULL, 5, NULL);
-    xTaskCreate(idle_monitor_task, "idle_mon", 3072, NULL, 4, NULL);
 #if MOINK_DIAG
     xTaskCreate(diag_hb_task, "diag_hb", 3072, NULL, 1, NULL);   /* 临时诊断 */
 #endif
@@ -1743,8 +1535,8 @@ void app_main(void)
         ESP_LOGI(TAG, "button wake: keep last frame, skip auto render");
     }
 
-    ota_web_confirm();
+    /* 应用 OTA 已退出，不再启动取消回滚的确认任务；USB ROM 刷写与物理分区保持原样。 */
 
-    ESP_LOGI(TAG, "ready: %s @ http://192.168.4.1 (heap %lu)",
-             netif_ap_ssid(), (unsigned long)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "ready: STA initialized, AP retired (heap %lu)",
+             (unsigned long)esp_get_free_heap_size());
 }

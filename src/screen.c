@@ -175,8 +175,7 @@ static void screen_task(void *arg)
 
     (void)screen_show(tpl);
 
-    /* R1.4.3-15：定时唤醒的看板重绘完成 → 立即允许回睡（非定时唤醒是空操作）。 */
-    power_auto_work_done();
+    /* 看板绘制完成只释放任务状态，不再触发主控回睡。 */
 
     s_busy = false;
     s_task = NULL;

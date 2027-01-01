@@ -1,11 +1,9 @@
 #include "netif_ap.h"
 #include "settings.h"
-#include "captive.h"
 
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
-#include "esp_mac.h"
 #include "esp_log.h"
 
 #include "freertos/FreeRTOS.h"
@@ -18,25 +16,13 @@
 
 static const char *TAG = "netif_ap";
 
-/* R1.4.2：4 → 6。用户反馈「一台设备连着时第二台连不上」，先排除「站数上限」这个
-   最直白的原因；ESP-IDF 的 SoftAP 上限是 10，配 DHCPS_MAX_STATION_NUM=8 仍有余量。 */
-#define AP_MAX_CONN 6
-/* R1.0.10：信道 1→6。SuperMini 部分批次板载天线阻抗失配 + 40MHz 晶振
-   60 次谐波落在 2400~2412MHz（信道 1 频段），信道 6 避开谐波密集区，
-   对正常批次无副作用（FB-001）。
-   ★ R1.3.5：仅在「STA 未连接」时生效 —— APSTA 共用一个射频，STA 连上后
-   信道必须跟随 STA，否则连不通。 */
-#define AP_CHANNEL  6
-
 /* STA 单个网络的等待上限。路由器重启/弱信号时留足余量，但也不能太久，
    否则列表里 3 个网络要等 36 s。 */
 #define STA_CONNECT_TIMEOUT_MS 12000
 /* 全部网络都失败后的退避重试间隔。 */
 #define STA_RETRY_BACKOFF_MS   15000
 
-static esp_netif_t *s_ap  = NULL;
 static esp_netif_t *s_sta = NULL;
-static char s_ssid[SETT_SSID_MAX];
 
 /* ---- STA 运行态 ----
    s_sta_up / s_sta_result 由事件回调写、连接任务与 HTTP 读；
@@ -47,111 +33,9 @@ static volatile int  s_try_idx  = -1;       /* 正在尝试的列表下标，-1 
 static volatile int  s_last_reason = 0;     /* 最近一次断开原因（wifi_err_reason_t），页面用来提示 */
 static char s_sta_ssid[SETT_SSID_MAX];
 static char s_sta_ip[16];
-static bool s_napt = false;
 static bool s_task_started = false;
 static TaskHandle_t s_sta_task = NULL;      /* 连接任务句柄，用于提前唤醒 */
 static SemaphoreHandle_t s_sta_done = NULL; /* 二值信号量：事件 → 连接任务 */
-
-/* 上一次写给 DHCP 的 DNS，避免每次 GOT_IP 都重启 DHCP 服务（会打断已连客户端续租）。 */
-static uint32_t s_dns_last = 0;
-
-/* ---------------- DHCP / 门户 ---------------- */
-
-static void configure_dhcp_portal(void)
-{
-    /* DHCP 选项只能在服务停止时修改。此前把 IP 地址本身传给
-       ESP_NETIF_DOMAIN_NAME_SERVER（该选项实际只接收 1 字节开关），调用会失败。 */
-    esp_err_t err = esp_netif_dhcps_stop(s_ap);
-    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
-        ESP_LOGW(TAG, "stop DHCP server failed: %s", esp_err_to_name(err));
-    }
-
-    esp_netif_dns_info_t dns = { 0 };
-    dns.ip.type = ESP_IPADDR_TYPE_V4;
-    dns.ip.u_addr.ip4.addr = esp_ip4addr_aton("192.168.4.1");
-    err = esp_netif_set_dns_info(s_ap, ESP_NETIF_DNS_MAIN, &dns);
-    if (err != ESP_OK) ESP_LOGW(TAG, "set DHCP DNS failed: %s", esp_err_to_name(err));
-    s_dns_last = dns.ip.u_addr.ip4.addr;   /* 与 dns_apply() 的缓存保持一致 */
-
-    uint8_t dns_offer = 1;
-    err = esp_netif_dhcps_option(s_ap, ESP_NETIF_OP_SET,
-                                 ESP_NETIF_DOMAIN_NAME_SERVER,
-                                 &dns_offer, sizeof(dns_offer));
-    if (err != ESP_OK) ESP_LOGW(TAG, "enable DHCP DNS offer failed: %s", esp_err_to_name(err));
-
-    /* 不下发 DHCP Option 114。该选项必须指向带可信 TLS 证书的 RFC 8908 JSON API，
-       不能直接填写本机 HTTP 页面；错误下发会让 iOS 识别到无网络却不打开门户。
-       纯离线 ESP32 热点继续使用兼容性更广的 DNS 劫持 + HTTP 探测重定向。 */
-
-    err = esp_netif_dhcps_start(s_ap);
-    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
-        ESP_LOGW(TAG, "start DHCP server failed: %s", esp_err_to_name(err));
-    }
-}
-
-/* 改写 DHCP 下发的 DNS。仅在值与上次不同时才重启 DHCP 服务。 */
-static void dns_apply(esp_ip4_addr_t dns)
-{
-    if (!s_ap) return;
-    if (dns.addr == s_dns_last) return;
-
-    esp_netif_dhcps_stop(s_ap);
-    esp_netif_dns_info_t info = { 0 };
-    info.ip.type = ESP_IPADDR_TYPE_V4;
-    info.ip.u_addr.ip4 = dns;
-    esp_err_t e = esp_netif_set_dns_info(s_ap, ESP_NETIF_DNS_MAIN, &info);
-    esp_netif_dhcps_start(s_ap);
-    if (e == ESP_OK) {
-        s_dns_last = dns.addr;
-        ESP_LOGI(TAG, "DHCP DNS -> " IPSTR, IP2STR(&dns));
-    } else {
-        ESP_LOGW(TAG, "set upstream DNS failed: %s", esp_err_to_name(e));
-    }
-}
-
-/*
- * 热点 DHCP 一律下发门户地址 192.168.4.1（R1.3.5，2026-11-06 修订）。
- *
- * 沿革：早先 NAPT 生效时把 DHCP DNS 换成上游，是因为 IDF 的 NAPT 不带 DNS relay，
- * 不换手机就解析不了域名。代价是客户端在租约内一直用上游，设备插不上手。
- *
- * 现在改由 captive 任务自己做 DNS 转发（前 60 秒只劫持系统探测域名，之后全部
- * 放行），所以这里保持固定值 —— 一旦在 NAPT 时换掉，客户端就绕过设备了，
- * 「有网也弹一次」的时间窗根本不成立。
- */
-static void dns_set_portal(void)
-{
-    if (!s_ap) return;
-
-    esp_ip4_addr_t dns;
-    dns.addr = esp_ip4addr_aton("192.168.4.1");
-    dns_apply(dns);
-}
-
-/* ---------------- NAPT ---------------- */
-
-static void napt_apply(bool on)
-{
-    if (!s_ap || !s_sta) return;
-
-    /* R1.4.3-2：只要 STA 连上就开转发。用户不需要理解「要不要勾这个」；
-       旧的 napt_on 设置位仍留在 NVS 里，但不再参与判断（页面已去掉勾选框）。 */
-    bool want = on;
-    if (want == s_napt) return;
-
-    /* ★ 必须传 AP 网卡（内网侧），不能传 STA。
-       lwIP 的 ip4_napt_enable() 是「按 IP 找网卡」来决定哪一侧算内网：
-       传 STA（192.168.1.26）会让手机来的 192.168.4.x 完全不匹配，包一个都不转发，
-       表现为 esp_netif_napt_enable() 返回 OK、状态显示已启用，但实际不通。 */
-    esp_err_t e = want ? esp_netif_napt_enable(s_ap) : esp_netif_napt_disable(s_ap);
-    if (e == ESP_OK) {
-        s_napt = want;
-        ESP_LOGI(TAG, "napt %s", want ? "enabled (热点可上网)" : "disabled");
-    } else {
-        ESP_LOGW(TAG, "napt %s failed: %s", want ? "enable" : "disable",
-                 esp_err_to_name(e));
-    }
-}
 
 /* ---------------- 事件 ---------------- */
 
@@ -160,37 +44,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     (void)arg;
 
     if (base == WIFI_EVENT) {
-        if (id == WIFI_EVENT_AP_STACONNECTED) {
-            wifi_event_ap_staconnected_t *e = (wifi_event_ap_staconnected_t *)data;
-            ESP_LOGI(TAG, "station " MACSTR " joined", MAC2STR(e->mac));
-            /* 开一次 60 秒门户窗口：这段时间里只劫持系统探测域名，
-               让手机必定弹一次登录页，同时网络本身仍可用。 */
-            captive_portal_arm();
-            return;
-        }
-        if (id == WIFI_EVENT_AP_STADISCONNECTED) {
-            wifi_event_ap_stadisconnected_t *e = (wifi_event_ap_stadisconnected_t *)data;
-            /* R1.4.2：reason 是排查「第二台设备连不上」的唯一线索
-               （2 = 认证超时 / 15 = 四次握手超时 / 200 以上是驱动侧原因）。
-               正常离开（8 = ASSOC_LEAVE）只走 LOGI；异常用 LOGE ——
-               生产固件日志级别是 ERROR，LOGI 是被编译掉的。 */
-            if (e->reason == 8) {
-                ESP_LOGI(TAG, "station " MACSTR " left", MAC2STR(e->mac));
-            } else {
-                ESP_LOGE(TAG, "station " MACSTR " dropped (reason %u), stations=%d",
-                         MAC2STR(e->mac), (unsigned)e->reason, netif_ap_client_count());
-            }
-            captive_apple_station_disconnected();
-            return;
-        }
         if (id == WIFI_EVENT_STA_DISCONNECTED) {
             wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *)data;
             ESP_LOGW(TAG, "sta: disconnected (reason %d)", e->reason);
             s_last_reason = (int)e->reason;
             s_sta_up = false;
             s_sta_ip[0] = '\0';
-            /* 链路断了就撤掉转发，回到「纯热点」状态（DNS 始终是门户地址，不用动）。 */
-            napt_apply(false);
             s_sta_result = 0;
             if (s_sta_done) xSemaphoreGive(s_sta_done);
             return;
@@ -213,8 +72,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
         esp_wifi_get_channel(&primary, &second);
         ESP_LOGI(TAG, "sta: got ip %s on '%s' (ch %u)", s_sta_ip, s_sta_ssid, primary);
-
-        napt_apply(true);
 
         if (s_sta_done) xSemaphoreGive(s_sta_done);
         return;
@@ -315,9 +172,13 @@ static void sta_task(void *arg)
                 esp_wifi_disconnect();
                 esp_wifi_stop();
                 vTaskDelay(pdMS_TO_TICKS(300));
-                esp_wifi_start();
-                netif_ap_apply();
-                netif_ap_apply_tx_power();
+                /* 只恢复共享 STA 驱动，不重新创建热点或门户。 */
+                esp_err_t err = esp_wifi_start();
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "sta: wifi restart failed: %s", esp_err_to_name(err));
+                } else {
+                    netif_ap_apply_tx_power();
+                }
                 fails = 0;
             }
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(STA_RETRY_BACKOFF_MS));
@@ -349,26 +210,14 @@ void netif_ap_apply_tx_power(void)
         ESP_LOGI(TAG, "wifi tx power level %u (%d qdBm, actual %d)", lvl, PWR_QDBM[lvl], (int)actual);
 }
 
-static void build_ssid(char *out, size_t n)
-{
-    const moink_settings_t *s = settings_get();
-    if (s->ap_ssid[0]) {
-        strlcpy(out, s->ap_ssid, n);
-        return;
-    }
-    uint8_t mac[6];
-    esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    snprintf(out, n, "MoInk-%02X%02X", mac[4], mac[5]);
-}
-
-void netif_ap_init(void)
+void netif_sta_init(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    /* 两个 netif 都必须在 esp_wifi_init() 之前创建（IDF 约定）。 */
-    s_ap  = esp_netif_create_default_wifi_ap();
+    /* 保留共享 STA 初始化与事件链；不创建 AP 网卡，也不启动 DHCP 门户。 */
     s_sta = esp_netif_create_default_wifi_sta();
+    configASSERT(s_sta);
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
@@ -380,64 +229,24 @@ void netif_ap_init(void)
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
-    netif_ap_apply();
+    ESP_ERROR_CHECK(esp_wifi_start());
+    netif_ap_apply_tx_power();
 }
 
 void netif_ap_apply(void)
 {
-    const moink_settings_t *s = settings_get();
-    build_ssid(s_ssid, sizeof(s_ssid));
-
-    wifi_config_t ap = { 0 };
-    strlcpy((char *)ap.ap.ssid, s_ssid, sizeof(ap.ap.ssid));
-    ap.ap.ssid_len = (uint8_t)strlen(s_ssid);
-
-    /* ★ APSTA 共用一个射频：STA 已连接时 AP 必须停在 STA 的信道，
-       此处若硬写 6 会把 STA 踢下线（或直接被驱动拒绝）。 */
-    uint8_t ch = AP_CHANNEL;
-    if (s_sta_up) {
-        uint8_t primary = 0;
-        wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
-        if (esp_wifi_get_channel(&primary, &second) == ESP_OK && primary) ch = primary;
-    }
-    ap.ap.channel = ch;
-    ap.ap.max_connection = AP_MAX_CONN;
-
-    if (s->ap_pass[0]) {
-        ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
-        strlcpy((char *)ap.ap.password, s->ap_pass, sizeof(ap.ap.password));
-    } else {
-        ap.ap.authmode = WIFI_AUTH_OPEN;
-    }
-
-    /* R1.0.8：运行时改热点配置不再用 ESP_ERROR_CHECK（失败即 abort 重启），
-       记录错误并让现有 AP 继续跑。 */
-    esp_err_t e1 = esp_wifi_set_config(WIFI_IF_AP, &ap);
-    if (e1 != ESP_OK) ESP_LOGE(TAG, "set_config failed: %s", esp_err_to_name(e1));
-    esp_err_t e2 = esp_wifi_start();
-    if (e2 != ESP_OK && e2 != ESP_ERR_WIFI_STATE)
-        ESP_LOGE(TAG, "wifi start failed: %s", esp_err_to_name(e2));
-
-    netif_ap_apply_tx_power();
-
-    configure_dhcp_portal();
-    /* 热点配置重建会把 DNS 打回默认值，这里显式重设一次（幂等，值没变就不重启 DHCP）。 */
-    dns_set_portal();
-
-    ESP_LOGI(TAG, "SoftAP '%s' up (open=%d, max %d, ch %u)",
-             s_ssid, s->ap_pass[0] == 0, AP_MAX_CONN, ch);
+    /* 旧 Web 尚待下一轮退出；暂留兼容符号，但绝不恢复已停用的热点。 */
+    ESP_LOGE(TAG, "AP retired; settings not applied");
 }
 
 int netif_ap_client_count(void)
 {
-    wifi_sta_list_t list;
-    if (esp_wifi_ap_get_sta_list(&list) != ESP_OK) return 0;
-    return list.num;
+    return 0;
 }
 
-const char *netif_ap_ssid(void) { return s_ssid; }
+const char *netif_ap_ssid(void) { return ""; }
 
 /* ---------------- STA 对外 API ---------------- */
 
@@ -465,7 +274,7 @@ int  netif_sta_reason(void)    { return s_last_reason; }
 const char *netif_sta_ssid(void) { return s_sta_up ? s_sta_ssid : ""; }
 const char *netif_sta_ip(void)   { return s_sta_up ? s_sta_ip   : ""; }
 int netif_sta_trying(void)       { return s_try_idx; }
-bool netif_napt_active(void)     { return s_napt; }
+bool netif_napt_active(void)     { return false; }
 
 int netif_sta_rssi(void)
 {
@@ -477,7 +286,7 @@ int netif_sta_rssi(void)
 
 void netif_napt_refresh(void)
 {
-    napt_apply(s_sta_up);
+    ESP_LOGE(TAG, "NAPT retired; forwarding remains disabled");
 }
 
 bool netif_upstream_dns(uint32_t *ip_be)
@@ -495,17 +304,13 @@ bool netif_upstream_dns(uint32_t *ip_be)
 
 void netif_shutdown_before_sleep(void)
 {
-    /* 深睡会 esp_wifi_stop()，先把 NAPT 撤掉，别让 lwIP 带着转发状态被硬停。 */
-    if (s_napt && s_ap) {
-        esp_netif_napt_disable(s_ap);
-        s_napt = false;
-    }
+    /* 本轮不改电源调用链；NAPT 已退出，无转发状态需要撤销。 */
 }
 
 /* ---------------- 扫描附近 AP（配网用） ----------------
  *
  * 只在用户点「扫描」时调用一次。为什么不做定时扫描：扫描要逐信道跳，
- * 射频一离开 AP 信道，热点内客户端就收不到包（1~2 s），已连的 STA 甚至可能瞬断。
+ * 射频逐信道跳转时，已连的 STA 可能瞬断，由连接任务重连。
  *
  * 内存：wifi_ap_record_t 约 112 B/条，最多取 32 条 ⇒ 3.6 KB 临时堆，
  * 扫完立刻释放；不占静态 RAM，也不放在 httpd 的 4 KB 栈上。
@@ -563,7 +368,6 @@ int netif_sta_scan(netif_scan_t *out, int max)
     for (int i = 0; i < (int)got && cnt < max; i++) {
         const char *ssid = (const char *)rec[i].ssid;
         if (!ssid[0]) continue;                       /* 空 SSID（隐藏网络） */
-        if (strcmp(ssid, s_ssid) == 0) continue;      /* 跳过自己的热点 */
 
         /* 同一 SSID 可能有多个 AP（mesh / 双频同名），只留最强的那条。 */
         int dup = -1;
