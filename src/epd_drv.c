@@ -356,9 +356,8 @@ static int epd_write_frame_a1_seq552(const uint8_t *buf)
     if (epd_set_window(W, 0, H - 1) != 0) return -1; /* 窗口 (0..767, 0..551) */
     if (epd_cmd(0x10, NULL, 0) != ESP_OK) return -1;  /* 写 RAM */
 
-    gpio_set_level(s_pin_dc, 1);
-    gpio_set_level(s_pin_cs, 0);
-    esp_err_t err = ESP_OK;
+    esp_err_t err = gpio_set_level(s_pin_dc, 1);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 0);
     for (int j = 0; j < H && err == ESP_OK; j++) {
         /* 默认（vrot 关）：缓冲自下而上存储，面板第 j 行取缓冲第 H-1-j 行并整行镜像。
            vrot 开：面板自带的那次 180° 与用户的 180° 相抵 → 直写。 */
@@ -369,7 +368,11 @@ static int epd_write_frame_a1_seq552(const uint8_t *buf)
             err = spi_tx(row, RB);
         }
     }
-    gpio_set_level(s_pin_cs, 1);
+    /* 像素门控失败也释放CS；保留最早错误，释放失败不能假报整帧写入成功。 */
+    esp_err_t release_err = gpio_set_level(s_pin_cs, 1);
+    if (release_err != ESP_OK)
+        ESP_LOGE(TAG, "frame CS release failed: %s", esp_err_to_name(release_err));
+    if (err == ESP_OK) err = release_err;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SPI tx failed: %s", esp_err_to_name(err));
         return -1;
@@ -411,10 +414,13 @@ static int epd_write_frame_2bpp(const uint8_t *buf)
         /* vrot：面板的 180° 与用户的 180° 相抵，行内也不再镜像（直写）。 */
         if (s_vrot) memcpy(row, src, row_bytes);
         else        row_mirror(row, src, row_bytes, false);
-        gpio_set_level(s_pin_dc, 1);
-        gpio_set_level(s_pin_cs, 0);
-        esp_err_t err = spi_tx(row, row_bytes);
-        gpio_set_level(s_pin_cs, 1);
+        esp_err_t err = gpio_set_level(s_pin_dc, 1);
+        if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 0);
+        if (err == ESP_OK) err = spi_tx(row, row_bytes);
+        esp_err_t release_err = gpio_set_level(s_pin_cs, 1);
+        if (release_err != ESP_OK)
+            ESP_LOGE(TAG, "row CS release failed: %s", esp_err_to_name(release_err));
+        if (err == ESP_OK) err = release_err;
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "SPI tx failed: %s", esp_err_to_name(err));
             return -1;

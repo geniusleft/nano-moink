@@ -428,7 +428,7 @@ static int gpio_configs, gpio_fail_at, level_sets, level_fail_at;
 static int bus_error, device_error, free_error, bus_calls, device_calls, free_calls;
 static int rst_fail_level = -1, rst_calls;
 static int gate_pin = -1, gate_level, gate_calls, release_calls, spi_calls;
-static int release_error, gate_cmd = -1;
+static int release_error, gate_cmd = -1, gate_skip;
 static int64_t clock_us;
 static uint8_t blob[106000];
 static uint16_t s_fw, s_fh;
@@ -453,7 +453,9 @@ int gpio_set_level(int pin, int level) {
         if (release_error && (gate_cmd < 0 || current_cmd == gate_cmd)) return release_error;
     }
     if (pin == gate_pin && level == gate_level &&
-        (gate_cmd < 0 || current_cmd == gate_cmd)) { gate_calls++; return -7; }
+        (gate_cmd < 0 || current_cmd == gate_cmd)) {
+        if (++gate_calls > gate_skip) return -7;
+    }
     if (pin == 1) dc = level;
     if (pin == 7) cs = level;
     if (pin == 3 && level == 0) {
@@ -513,7 +515,7 @@ static void reset_test(void) {
     bus_error = device_error = free_error = bus_calls = device_calls = free_calls = 0;
     rst_fail_level = -1; rst_calls = 0;
     gate_pin = -1; gate_level = gate_calls = release_calls = spi_calls = release_error = 0;
-    gate_cmd = -1;
+    gate_cmd = -1; gate_skip = 0;
 }
 """
         cases = r"""
@@ -564,6 +566,22 @@ int main(void) {
     int cases = 0;
     for (int panel = 0; panel <= 1; panel++) {
         assert(epd_set_panel(panel) == 0);
+        const int pixel_gates[][2] = {{1, 1}, {7, 0}, {7, 1}};
+        for (unsigned i = 0; i < sizeof(pixel_gates) / sizeof(pixel_gates[0]); i++) {
+            reset_test(); gate_cmd = 0x10;
+            gate_pin = pixel_gates[i][0]; gate_level = pixel_gates[i][1];
+            gate_skip = i == 2 ? 1 : 0; /* 0x10命令自身先释放一次CS，不是像素收尾。 */
+            assert(epd_write_frame_2bpp(blob + 16) != 0);
+            assert(rows == (i == 2 ? (panel ? 552 : 1) : 0));
+            assert(cmd_counts[0x12] == 0 && cmd_counts[0x02] == 0);
+            reset_test(); gate_cmd = 0x10;
+            gate_pin = pixel_gates[i][0]; gate_level = pixel_gates[i][1];
+            gate_skip = i == 2 ? 1 : 0;
+            assert(frame_blob_commit_display(768, 552) != 0);
+            assert(unmaps == 1 && releases == 1);
+            assert(cmd_counts[0x12] == 0 && cmd_counts[0x07] == 0);
+            if (i != 2) assert(rows == 0 && cs == 1);
+        }
         for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
             reset_test(); gate_pin = gates[i][0]; gate_level = gates[i][1];
             assert_frame_failure();
@@ -683,6 +701,7 @@ int main(void) {
     }
     puts("real RST: 10 A0/A1 reset failure paths, no command/refresh PASS");
     puts("real command GPIO/frame: 8 early failures + 8 finishing failures PASS");
+    puts("real full-frame GPIO: 12 A0/A1 direct/frame pixel failure paths PASS");
     printf("real driver/SPI: %d command/data/BUSY cases + A1 init BUSY PASS\n", cases);
 }
 """
