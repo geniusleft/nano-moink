@@ -127,11 +127,20 @@ void frame_blob_unmap(void)
 int frame_blob_begin(size_t total)
 {
     if (!s_scr || !s_fb_mutex) return -1;
+    /* 必须容纳整帧及扇区对齐后的擦除范围；不能缩小擦除后继续写半帧。
+       加法先验界，避免异常长度回绕成小范围擦除。 */
+    if (total == 0 || total > s_scr->size || total > SIZE_MAX - 4095u) {
+        ESP_LOGE(TAG, "scratch frame size invalid: %lu", (unsigned long)total);
+        return -1;
+    }
+    size_t need = (total + 4095u) & ~(size_t)4095u;
+    if (need > s_scr->size) {
+        ESP_LOGE(TAG, "scratch aligned frame exceeds capacity");
+        return -1;
+    }
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(8000)) != pdTRUE) return -1;
 
     scr_unmap();                       /* 写之前必须解除映射 */
-    size_t need = (total + 4095u) & ~(size_t)4095u;   /* 对齐到 4 KB 扇区 */
-    if (need < 4096u || need > s_scr->size) need = s_scr->size;
     if (esp_partition_erase_range(s_scr, 0, need) != ESP_OK) {
         ESP_LOGE(TAG, "scratch erase failed");
         xSemaphoreGive(s_fb_mutex);

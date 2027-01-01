@@ -485,6 +485,60 @@ int main(void) {
         self.compile_run(mocks + sdk + declarations_and_init + lock_and_monitor +
                          startup + cases, flags=("-DMOINK_HW=2",))
 
+    def test_actual_frame_begin_capacity_gate(self):
+        frame = (SRC / "frame.c").read_text()
+        begin = frame[frame.index("int frame_blob_begin(size_t total)"):
+                      frame.index("int frame_blob_append(")]
+        mocks = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#define ESP_OK 0
+#define pdTRUE 1
+#define pdMS_TO_TICKS(n) (n)
+typedef struct { size_t size; } partition_t;
+static partition_t partition;
+static const partition_t *s_scr = &partition;
+static void *s_fb_mutex = &partition;
+static uint32_t s_wr = 7, s_io_n = 9;
+static int takes, gives, unmaps, erases, errors, erase_error;
+static size_t erased;
+static const char *TAG = "frame";
+#define ESP_LOGE(tag, ...) ((void)(tag), errors++)
+static int xSemaphoreTake(void *mutex, int timeout) {
+    assert(mutex == &partition && timeout == 8000); takes++; return pdTRUE;
+}
+static void xSemaphoreGive(void *mutex) { assert(mutex == &partition); gives++; }
+static void scr_unmap(void) { unmaps++; }
+static int esp_partition_erase_range(const void *p, size_t offset, size_t size) {
+    assert(p == &partition && offset == 0 && size <= partition.size);
+    erased = size; erases++; return erase_error;
+}
+"""
+        cases = r"""
+int main(void) {
+    partition.size = 131072;
+    assert(frame_blob_begin(0) != 0);
+    assert(frame_blob_begin(131073) != 0);
+    partition.size = SIZE_MAX;
+    assert(frame_blob_begin(SIZE_MAX) != 0);
+    partition.size = 106000;
+    assert(frame_blob_begin(106000) != 0); /* 整帧能放入但擦除对齐范围不足。 */
+    assert(takes == 0 && unmaps == 0 && erases == 0 && gives == 0 && errors == 4);
+    assert(s_wr == 7 && s_io_n == 9);
+    partition.size = 131072;
+    assert(frame_blob_begin(106000) == 0 && erased == 106496);
+    assert(takes == 1 && unmaps == 1 && erases == 1 && gives == 0);
+    assert(s_wr == 0 && s_io_n == 0);
+    assert(frame_blob_begin(131072) == 0 && erased == 131072);
+    s_wr = 7; s_io_n = 9; erase_error = -1;
+    assert(frame_blob_begin(106000) != 0);
+    assert(takes == 3 && unmaps == 3 && erases == 3 && gives == 1 && errors == 5);
+    assert(s_wr == 7 && s_io_n == 9);
+}
+"""
+        self.compile_run(mocks + begin + cases)
+
     def test_actual_frame_init_allocation_failures(self):
         frame = (SRC / "frame.c").read_text()
         init = frame[frame.index("int frame_init(void)"):
