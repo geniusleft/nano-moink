@@ -168,13 +168,22 @@ static esp_err_t epd_cmd(uint8_t cmd, const uint8_t *data, size_t len)
     return err;
 }
 
-static void epd_reset(void)
+static int epd_reset(void)
 {
     vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(s_pin_rst, 0);
+    esp_err_t err = gpio_set_level(s_pin_rst, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD reset low failed: %s", esp_err_to_name(err));
+        return -1;
+    }
     vTaskDelay(pdMS_TO_TICKS(40));
-    gpio_set_level(s_pin_rst, 1);
+    err = gpio_set_level(s_pin_rst, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD reset high failed: %s", esp_err_to_name(err));
+        return -1;
+    }
     vTaskDelay(pdMS_TO_TICKS(50));
+    return 0;
 }
 
 static int epd_wait_busy(uint32_t timeout_ms)
@@ -248,7 +257,8 @@ static int epd_set_window(int width, int ys, int ye)
  */
 static int epd_panel_init_a1(void)
 {
-    epd_reset();
+    /* 复位脚失败不能继续配置控制器，否则后续SPI成功也不代表面板已初始化。 */
+    if (epd_reset() != 0) return -1;
     if (epd_wait_busy(BUSY_TIMEOUT_LONG_MS) != 0) return -1;
     vTaskDelay(pdMS_TO_TICKS(30));
 
@@ -287,7 +297,7 @@ static int epd_panel_init(void)
                         (uint8_t)(s_prof->h >> 8), (uint8_t)(s_prof->h & 0xFF) };
     uint8_t z = 0x00;
 
-    epd_reset();
+    if (epd_reset() != 0) return -1;
     if (epd_wait_busy(BUSY_TIMEOUT_INIT_MS) != 0) return -1;
     vTaskDelay(pdMS_TO_TICKS(30));
 

@@ -426,6 +426,7 @@ static int fail_at, cmd_counts[256], injected, busy_cmd = -2, no_edge;
 static int row_fail, rows, reset_count;
 static int gpio_configs, gpio_fail_at, level_sets, level_fail_at;
 static int bus_error, device_error, free_error, bus_calls, device_calls, free_calls;
+static int rst_fail_level = -1, rst_calls;
 static int64_t clock_us;
 static uint8_t blob[106000];
 static uint16_t s_fw, s_fh;
@@ -441,6 +442,10 @@ int gpio_config(const gpio_config_t *config) {
 }
 int gpio_set_level(int pin, int level) {
     if (++level_sets == level_fail_at) return -1;
+    if (pin == 3) {
+        rst_calls++;
+        if (level == rst_fail_level) return -1;
+    }
     if (pin == 1) dc = level;
     if (pin == 7) cs = level;
     if (pin == 3 && level == 0) {
@@ -497,6 +502,7 @@ static void reset_test(void) {
     clock_us = 0; unmaps = releases = frame_maps = 0;
     gpio_configs = gpio_fail_at = level_sets = level_fail_at = 0;
     bus_error = device_error = free_error = bus_calls = device_calls = free_calls = 0;
+    rst_fail_level = -1; rst_calls = 0;
 }
 """
         cases = r"""
@@ -529,6 +535,15 @@ int main(void) {
     int cases = 0;
     for (int panel = 0; panel <= 1; panel++) {
         assert(epd_set_panel(panel) == 0);
+        for (int level = 0; level <= 1; level++) {
+            reset_test(); rst_fail_level = level;
+            assert(epd_panel_init() != 0 && rst_calls == level + 1);
+            for (int command = 0; command < 256; command++) assert(cmd_counts[command] == 0);
+            reset_test(); rst_fail_level = level;
+            assert_frame_failure();
+            assert(rst_calls == 3 * (level + 1) && rows == 0 && reset_count == 3 * level);
+            for (int command = 0; command < 256; command++) assert(cmd_counts[command] == 0);
+        }
         reset_test();
         assert(frame_blob_commit_display(768, 552) == 0);
         assert(cmd_counts[0x12] == 1 && cmd_counts[0x02] == 1 && cmd_counts[0x07] == 1);
@@ -612,6 +627,12 @@ int main(void) {
     /* A1专属函数第二次复位后的BUSY检查，以真实函数直接验证。 */
     reset_test(); busy_cmd = -1;
     assert(epd_panel_init_a1() != 0 && cmd_counts[0xAA] == 0);
+    for (int level = 0; level <= 1; level++) {
+        reset_test(); rst_fail_level = level;
+        assert(epd_panel_init_a1() != 0 && rst_calls == level + 1);
+        assert(cmd_counts[0xAA] == 0 && rows == 0);
+    }
+    puts("real RST: 10 A0/A1 reset failure paths, no command/refresh PASS");
     printf("real driver/SPI: %d command/data/BUSY cases + A1 init BUSY PASS\n", cases);
 }
 """
