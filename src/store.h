@@ -66,6 +66,17 @@ int store_slot_phys(int idx);
 /* 启动时探测 "store" 分区；缺失（旧分区表 OTA 上来的设备）时 slots = 0。 */
 void store_init(void);
 
+typedef enum {
+    STORE_BOOT_ERROR = -1,   /* 真正读取/锁错误；调用者报告后回落默认。 */
+    STORE_BOOT_READY = 0,
+    STORE_BOOT_EMPTY = 1     /* 无元数据、显式空库或候选全部无效。 */
+} store_boot_result_t;
+
+/* P02只读启动入口：最多8槽，校验固定格式和完整原载荷CRC，不自愈落盘。
+   valid的bit i表示逻辑槽i通过校验；物理偏移仍须走store_slot_phys。
+   错误时清空输出且返回ERROR，不把局部扫描结果当成成功。启动不启用写消费者。 */
+store_boot_result_t store_boot_discover(uint8_t *valid);
+
 /* 可用槽位数；0 = 分区不存在，轮播功能不可用。 */
 int store_slots(void);
 

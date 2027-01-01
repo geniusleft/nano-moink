@@ -178,20 +178,30 @@ uint32_t frame_blob_bytes(void)
     return s_wr + s_io_n;
 }
 
-int frame_blob_commit_display(uint16_t w, uint16_t h)
+int frame_blob_commit_display_started(uint16_t w, uint16_t h, bool *started)
 {
+    if (started) *started = false;
     s_fw = w;
     s_fh = h;
 
     int r = -1;
     if (scr_flush() == 0) {
         const uint8_t *base = frame_blob_map();
-        if (base) r = epd_display_2bpp_wh(base + FRAME_HDR_LEN, w, h);
+        if (base) {
+            /* flush/映射失败仍属准备阶段；驱动调用后即使失败也不可补刷默认。 */
+            if (started) *started = true;
+            r = epd_display_2bpp_wh(base + FRAME_HDR_LEN, w, h);
+        }
     }
     scr_unmap();
     xSemaphoreGive(s_fb_mutex);
     if (r == 0) r = epd_panel_deep_sleep();
     return r;
+}
+
+int frame_blob_commit_display(uint16_t w, uint16_t h)
+{
+    return frame_blob_commit_display_started(w, h, NULL);
 }
 
 /* ---------------- 生命周期 ---------------- */
@@ -557,13 +567,18 @@ esp_err_t frame_upload_handler(httpd_req_t *req)
 
 /* R1.3.0 轮播切图：读 store 槽 -> 校验几何 -> 整屏显示。
    直接 mmap 该槽，不再经 RAM 中转。显示后送面板深睡。 */
-int frame_display_slot(int slot)
+static int frame_display_slot_common(int slot, bool *started)
 {
-    if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) return -1;
+    if (started) *started = false;
+    if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        ESP_LOGE(TAG, "slot %d frame lock timed out", slot);
+        return -1;
+    }
 
     const esp_partition_t *sp = store_part();
     int phys = store_slot_phys(slot);
     if (!sp || phys < 0) {
+        ESP_LOGE(TAG, "slot %d unavailable", slot);
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
@@ -571,6 +586,7 @@ int frame_display_slot(int slot)
 
     uint8_t hdr[16];
     if (esp_partition_read(sp, off, hdr, 16) != ESP_OK) {
+        ESP_LOGE(TAG, "slot %d header read failed", slot);
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
@@ -580,6 +596,7 @@ int frame_display_slot(int slot)
     uint16_t h = (uint16_t)((hdr[6] << 8) | hdr[7]);
     if (hdr[0] != STORE_MAGIC0 || hdr[1] != STORE_MAGIC1 ||
         !epd_frame_geom_ok(w, h, len)) {
+        ESP_LOGE(TAG, "slot %d invalid geometry", slot);
         xSemaphoreGive(s_fb_mutex);
         return -1;
     }
@@ -595,9 +612,22 @@ int frame_display_slot(int slot)
 
     s_fw = w;
     s_fh = h;
+    /* P02只在未进入驱动前允许默认回落，驱动失败可能已改变物理画面，不能二刷。
+       当前启动不启用图库写消费者，校验后到映射显示期间原槽保持只读稳定。 */
+    if (started) *started = true;
     int r = epd_display_2bpp_wh((const uint8_t *)p + 16, w, h);
     esp_partition_munmap(hh);
     xSemaphoreGive(s_fb_mutex);
     if (r == 0) r = epd_panel_deep_sleep();
     return r;
+}
+
+int frame_display_slot(int slot)
+{
+    return frame_display_slot_common(slot, NULL);
+}
+
+int frame_display_boot_slot(int slot, bool *started)
+{
+    return frame_display_slot_common(slot, started);
 }

@@ -13,6 +13,7 @@
 #define MOINK_DISPLAY_DRIVER_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #define DISPLAY_EPD_WIDTH   768
 #define DISPLAY_EPD_HEIGHT  552
@@ -39,5 +40,8 @@ typedef void (*fb_strip_fn)(int32_t y0, int32_t rows);
 
 /* 按页面 packFull 的坐标契约（行倒序 + 行内镜像）落成一次整帧刷新（约 30 s）。 */
 int fb_render_frame(fb_strip_fn fn);
+
+/* 同一条带/新CRC路径；started仅在真正进入屏驱动前置true。 */
+int fb_render_frame_started(fb_strip_fn fn, bool *started);
 
 #endif /* MOINK_DISPLAY_DRIVER_H */
