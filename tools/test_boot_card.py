@@ -39,10 +39,26 @@ CARD_TEST = r"""
 #include "frame.h"
 #include "font_bitmap.h"
 #include "manual_canvas.h"
+#include "store.h"
 
 static unsigned char blob[106000], previous[106000];
 static int used, begins, commits, aborts, reads, appends;
 static int read_fail, begin_fail, append_fail, commit_fail;
+static int source_map_fail, source_maps, source_unmaps, prepare_commit_fail;
+static unsigned char source_frame[106000], source_before[106000];
+static esp_partition_t source_partition;
+const esp_partition_t *store_part(void) { return &source_partition; }
+int store_slot_phys(int slot) { assert(slot == 1); return 5; }
+int esp_partition_mmap(const esp_partition_t *p, size_t off, size_t n, int type,
+                       const void **out, esp_partition_mmap_handle_t *handle) {
+    assert(p == &source_partition && off == 5 * STORE_SLOT_SZ && n == 106000);
+    assert(type == ESP_PARTITION_MMAP_DATA); source_maps++;
+    if (source_map_fail) return -1;
+    *out = source_frame; *handle = 77; return 0;
+}
+void esp_partition_munmap(esp_partition_mmap_handle_t handle) {
+    assert(handle == 77); source_unmaps++;
+}
 static unsigned char mac[6] = {0x10, 0x20, 0x30, 0xA1, 0xB2, 0xC3};
 static time_t clock_value = 45296;
 static int clock_reads;
@@ -52,8 +68,18 @@ time_t time(time_t *out) {
     return clock_value;
 }
 static manual_canvas_t expected_canvas;
+static int expected_wallpaper;
 static void expected_strip(int32_t y0, int32_t rows) {
     manual_canvas_clip_rows(&expected_canvas, y0, rows);
+    if (expected_wallpaper) {
+        for (int y = y0; y < y0 + rows; y++) for (int x = 0; x < 768; x++)
+            epd_fb_set_pixel(x, y, (x / 17 + y / 13) % 4);
+        manual_canvas_rect_fill(&expected_canvas, 0, 520, 768, 32, MANUAL_COLOR_WHITE);
+        manual_canvas_text_midline(&expected_canvas, 12, 536, "ID: B2C3", 18, MANUAL_COLOR_BLACK);
+        manual_canvas_text_midline(&expected_canvas, 120, 536, "Device time:", 18, MANUAL_COLOR_BLACK);
+        manual_canvas_text_midline(&expected_canvas, 250, 536, "1970-01-01 12:34:56", 18, MANUAL_COLOR_BLACK);
+        return;
+    }
     manual_canvas_clear(&expected_canvas, MANUAL_COLOR_WHITE);
     manual_canvas_text(&expected_canvas, 48, 196, "started", MANUAL_COLOR_BLACK, 1);
     manual_canvas_text(&expected_canvas, 48, 292, "ID: B2C3", MANUAL_COLOR_BLACK, 1);
@@ -85,10 +111,16 @@ int frame_blob_commit_display(uint16_t w, uint16_t h) {
     assert(w == 768 && h == 552 && used == sizeof(blob));
     return commit_fail;
 }
+int frame_blob_commit_display_started(uint16_t w, uint16_t h, bool *started) {
+    if (prepare_commit_fail) return -1;
+    if (started) *started = true;
+    return frame_blob_commit_display(w, h);
+}
 static void reset(void) {
     begins = commits = aborts = reads = appends = 0;
     read_fail = begin_fail = append_fail = commit_fail = 0;
     clock_reads = 0;
+    source_map_fail = source_maps = source_unmaps = prepare_commit_fail = 0;
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -141,6 +173,56 @@ int main(int argc, char **argv) {
     assert(boot_card_show() == 0 && commits == 1);
     assert(!memcmp(previous, blob, sizeof(blob)));
     assert(fb_render_frame(NULL) != 0);
+    source_partition.size = 8 * STORE_SLOT_SZ;
+    memset(source_frame, 0xAA, sizeof(source_frame));
+    for (int y = 0; y < 552; y++) for (int x = 0; x < 768; x++) {
+        int col = 767 - x, off = 16 + (551 - y) * 192 + col / 4;
+        unsigned color = (x / 17 + y / 13) % 4, shift = 6 - 2 * (col % 4);
+        source_frame[off] = (source_frame[off] & ~(3u << shift)) | (color << shift);
+    }
+    const unsigned char source_header[16] = {
+        0xA5, 0x5A, 1, 1, 3, 0, 2, 40, 0, 1, 158, 0, 0xEC, 0x9C, 0, 0
+    };
+    memcpy(source_frame, source_header, sizeof(source_header));
+    memcpy(source_before, source_frame, sizeof(source_frame));
+    bool started = false;
+    reset();
+    assert(boot_wallpaper_show(1, &started) == 0 && started);
+    assert(reads == 1 && clock_reads == 1 && begins == 1 && commits == 1 && aborts == 0);
+    assert(source_maps == 1 && source_unmaps == 1 && !memcmp(source_before, source_frame, sizeof(source_frame)));
+    char output[1024]; assert(snprintf(output, sizeof(output), "%s.wallpaper", argv[1]) > 0);
+    f = fopen(output, "wb");
+    assert(f && fwrite(blob, 1, sizeof(blob), f) == sizeof(blob) && fclose(f) == 0);
+    memcpy(previous, blob, sizeof(blob));
+    expected_wallpaper = 1; reset();
+    assert(fb_render_frame(expected_strip) == 0 && !memcmp(previous, blob, sizeof(blob)));
+    reset(); assert(boot_wallpaper_show(1, &started) == 0);
+    assert(!memcmp(previous, blob, sizeof(blob)));
+    clock_value++;
+    reset(); assert(boot_wallpaper_show(1, &started) == 0);
+    assert(memcmp(previous, blob, sizeof(blob)) && clock_reads == 1);
+    clock_value--;
+    for (int failure = 0; failure < 6; failure++) {
+        reset(); started = true;
+        read_fail = failure == 0;
+        source_map_fail = failure == 1;
+        begin_fail = failure == 2;
+        append_fail = failure == 3;
+        prepare_commit_fail = failure == 4;
+        commit_fail = failure == 5;
+        assert(boot_wallpaper_show(1, &started) != 0);
+        assert(started == (failure == 5));
+        assert(source_unmaps == (failure >= 2));
+        assert(aborts == (failure == 3));
+        assert(!memcmp(source_before, source_frame, sizeof(source_frame)));
+    }
+    reset(); clock_value = -1; started = true;
+    assert(boot_wallpaper_show(1, &started) != 0 && !started && !source_maps && !begins);
+    reset(); clock_value = 45296; append_fail = 100;
+    assert(boot_wallpaper_show(1, &started) != 0 && !started && aborts == 1);
+    assert(source_maps == 1 && source_unmaps == 1 && !memcmp(source_before, source_frame, sizeof(source_frame)));
+    reset(); source_partition.size = 5 * STORE_SLOT_SZ + 105999;
+    assert(boot_wallpaper_show(1, &started) != 0 && !started && !source_maps && !begins);
     puts("real canvas/fb: stable ID, changed ID, one commit, failure cleanup PASS");
 }
 """
@@ -193,7 +275,7 @@ static store_boot_result_t store_boot_discover(uint8_t *valid) {
     discovery_calls++; *valid = valid_bits; return discovery_result;
 }
 static uint32_t esp_random(void) { random_calls++; return random_value; }
-static int frame_display_boot_slot(int slot, bool *started) {
+static int boot_wallpaper_show(int slot, bool *started) {
     stored_calls++; stored_slot = slot; *started = display_started; return stored_error;
 }
 """
@@ -295,6 +377,18 @@ class BootCardTests(unittest.TestCase):
             '#include "esp_err.h"\nint esp_efuse_mac_get_default(unsigned char *out);\n')
         (self.work / "esp_http_server.h").write_text(
             '#include <stdbool.h>\n#include "esp_err.h"\ntypedef struct httpd_req httpd_req_t;\n')
+        (self.work / "esp_partition.h").write_text("""
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+typedef struct { uint32_t size; } esp_partition_t;
+typedef unsigned esp_partition_mmap_handle_t;
+#define ESP_PARTITION_MMAP_DATA 0
+int esp_partition_mmap(const esp_partition_t *p, size_t off, size_t n, int type,
+                       const void **out, esp_partition_mmap_handle_t *handle);
+void esp_partition_munmap(esp_partition_mmap_handle_t handle);
+""")
         frame = self.work / "card.bin"
         self.compile_run(CARD_TEST, ("boot_card.c", "fb.c", "manual_canvas.c",
                                     "rotation.c", "font_bitmap.c"), (frame,),
@@ -319,12 +413,40 @@ class BootCardTests(unittest.TestCase):
         self.assertTrue(any(p == 0 for row in pixels[388:436] for p in row[48:600]))
         self.assertTrue(any(p == 0 for row in pixels[444:492] for p in row[48:400]))
         self.assertTrue(all(p == 1 for row in pixels[:190] for p in row))
+        wallpaper = Path(str(frame) + ".wallpaper").read_bytes()
+        self.assertEqual(len(wallpaper), 106000)
+        self.assertEqual(wallpaper[:12], data[:12])
+        self.assertEqual(int.from_bytes(wallpaper[12:14], "big"),
+                         binascii.crc_hqx(wallpaper[16:], 0xFFFF))
+        source_payload = bytearray(105984)
+        wallpaper_pixels = []
+        for y in range(552):
+            row = []
+            for x in range(768):
+                r, col = 551 - y, 767 - x
+                offset, shift = r * 192 + col // 4, 6 - 2 * (col % 4)
+                original = (x // 17 + y // 13) % 4
+                source_payload[offset] |= original << shift
+                pixel = (wallpaper[16 + offset] >> shift) & 3
+                if y < 520:
+                    self.assertEqual(pixel, original)
+                row.append(pixel)
+            wallpaper_pixels.append(row)
+        self.assertNotEqual(binascii.crc_hqx(source_payload, 0xFFFF),
+                            int.from_bytes(wallpaper[12:14], "big"))
+        self.assertEqual({p for row in wallpaper_pixels[:520] for p in row}, {0, 1, 2, 3})
+        self.assertEqual({p for row in wallpaper_pixels[520:] for p in row}, {0, 1})
+        self.assertTrue(all(p == 1 for row in wallpaper_pixels[520:526] for p in row))
+        for left, right in ((12, 100), (120, 240), (250, 500)):
+            self.assertTrue(any(p == 0 for row in wallpaper_pixels[526:550] for p in row[left:right]))
         output = os.environ.get("P01_TEST_OUTPUT_DIR")
         if output:
             directory = Path(output)
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "p01-card.bin").write_bytes(data)
             write_png(directory / "p01-card.png", pixels)
+            (directory / "p02-wallpaper.bin").write_bytes(wallpaper)
+            write_png(directory / "p02-wallpaper.png", wallpaper_pixels)
 
     def test_actual_startup_with_old_settings_and_failures(self):
         main = (SRC / "main.c").read_text()
@@ -950,11 +1072,12 @@ int main(void) {
 
     def test_actual_commit_releases_resources_on_failure(self):
         frame = (SRC / "frame.c").read_text()
-        commit = frame[frame.index("int frame_blob_commit_display("):
+        commit = frame[frame.index("int frame_blob_commit_display_started("):
                        frame.index("/* ---------------- 生命周期")]
         mocks = r"""
 #include <assert.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #define FRAME_HDR_LEN 16
 static uint16_t s_fw, s_fh;
@@ -981,7 +1104,9 @@ int main(void) {
         map_error = failure == 2;
         driver_error = failure == 3;
         sleep_error = failure == 4;
-        int r = frame_blob_commit_display(768, 552);
+        bool started = true;
+        int r = frame_blob_commit_display_started(768, 552, &started);
+        assert(started == (failure == 0 || failure == 3 || failure == 4));
         assert((r == 0) == (failure == 0));
         assert(unmaps == 1 && releases == 1 && sleeps == (failure == 0 || failure == 4));
         assert(maps == (failure != 1));
@@ -1038,7 +1163,7 @@ int spi_bus_free(int host);
         (self.work / "freertos/FreeRTOS.h").write_text("#define pdMS_TO_TICKS(ms) (ms)\n")
         (self.work / "freertos/task.h").write_text("void vTaskDelay(unsigned ticks);\n")
         frame = (SRC / "frame.c").read_text()
-        commit = frame[frame.index("int frame_blob_commit_display("):
+        commit = frame[frame.index("int frame_blob_commit_display_started("):
                        frame.index("/* ---------------- 生命周期")]
         code = r"""
 #include <assert.h>

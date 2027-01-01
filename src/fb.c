@@ -81,8 +81,9 @@ static const uint8_t *packed_row(int32_t y)
  * 落帧顺序：payload 行号 r 递增对应原生行自下而上，所以必须从最下面那条开始；
  * 不足一条的余量留在顶端（最后一次画）。
  */
-int fb_render_frame(fb_strip_fn fn)
+int fb_render_frame_started(fb_strip_fn fn, bool *started)
 {
+    if (started) *started = false;
     if (!fn) return -1;
 
     /* ---- 第一遍：只算 CRC（帧头要写在正文前面，正文还没生成） ---- */
@@ -144,5 +145,10 @@ int fb_render_frame(fb_strip_fn fn)
     }
 
     s_rows = 0;
-    return frame_blob_commit_display(FB_W, FB_H);
+    return frame_blob_commit_display_started(FB_W, FB_H, started);
+}
+
+int fb_render_frame(fb_strip_fn fn)
+{
+    return fb_render_frame_started(fn, NULL);
 }

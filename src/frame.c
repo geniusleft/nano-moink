@@ -178,20 +178,30 @@ uint32_t frame_blob_bytes(void)
     return s_wr + s_io_n;
 }
 
-int frame_blob_commit_display(uint16_t w, uint16_t h)
+int frame_blob_commit_display_started(uint16_t w, uint16_t h, bool *started)
 {
+    if (started) *started = false;
     s_fw = w;
     s_fh = h;
 
     int r = -1;
     if (scr_flush() == 0) {
         const uint8_t *base = frame_blob_map();
-        if (base) r = epd_display_2bpp_wh(base + FRAME_HDR_LEN, w, h);
+        if (base) {
+            /* flush/映射失败仍属准备阶段；驱动调用后即使失败也不可补刷默认。 */
+            if (started) *started = true;
+            r = epd_display_2bpp_wh(base + FRAME_HDR_LEN, w, h);
+        }
     }
     scr_unmap();
     xSemaphoreGive(s_fb_mutex);
     if (r == 0) r = epd_panel_deep_sleep();
     return r;
+}
+
+int frame_blob_commit_display(uint16_t w, uint16_t h)
+{
+    return frame_blob_commit_display_started(w, h, NULL);
 }
 
 /* ---------------- 生命周期 ---------------- */

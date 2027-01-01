@@ -1464,9 +1464,9 @@ void app_main(void)
             if (!(valid & (1u << slot))) continue;
             if (choice-- == 0) break;
         }
-        /* 第1轮只接通已校验原图的一次显示；ID/时间局部合成留待复审后下一切片。 */
+        /* 原CRC负责候选有效性；壁纸信息条带合成后由fb生成新CRC，一次提交。 */
         bool started = false;
-        int r = frame_display_boot_slot(slot, &started);
+        int r = boot_wallpaper_show(slot, &started);
         if (r == 0) return;
         ESP_LOGE(TAG, "boot wallpaper %s failed: %d",
                  started ? "display" : "preparation", r);

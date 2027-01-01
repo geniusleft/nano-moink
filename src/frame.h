@@ -95,6 +95,8 @@ int frame_display_boot_slot(int slot, bool *started);
 int  frame_blob_begin(size_t total);
 int  frame_blob_append(const void *d, int n);
 int  frame_blob_commit_display(uint16_t w, uint16_t h);
+/* 同一提交/释放路径，started区分flush/映射准备失败与驱动/面板收尾失败。 */
+int  frame_blob_commit_display_started(uint16_t w, uint16_t h, bool *started);
 void frame_blob_abort(void);
 uint32_t frame_blob_bytes(void);
 
