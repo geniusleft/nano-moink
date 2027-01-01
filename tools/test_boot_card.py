@@ -793,6 +793,8 @@ static uint8_t count_value, alive_value;
 static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000];
 static esp_partition_t part;
 static int mutex_object, frame_lock;
+static void *active_lock;
+static int frame_lock_fail, frame_read_fail, frame_map_fail, frame_reads;
 const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name) {
     assert(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_ANY);
     assert(!strcmp(name, "store")); return absent ? NULL : &part;
@@ -800,6 +802,10 @@ const esp_partition_t *esp_partition_find_first(int type, int subtype, const cha
 esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *data, size_t n) {
     assert(held && p == &part && off <= part.size && n <= part.size - off && n <= 1024);
     reads++; if (reads == read_fail) return -8;
+    if (active_lock == &frame_lock) {
+        assert(n == 16); frame_reads++;
+        if (frame_read_fail) return -8;
+    }
     memcpy(data, flash + off, n); return ESP_OK;
 }
 esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const void *data, size_t n) {
@@ -830,16 +836,19 @@ esp_err_t nvs_commit(nvs_handle_t handle) { (void)handle; abort(); }
 void *xSemaphoreCreateMutex(void) { creates++; return mutex_fail ? NULL : &mutex_object; }
 int xSemaphoreTake(void *lock, int timeout) {
     assert((lock == &mutex_object || lock == &frame_lock) && timeout == 5000 && !held);
-    takes++; if (lock_fail) return 0; held = 1; return pdTRUE;
+    takes++;
+    if (lock_fail || (lock == &frame_lock && frame_lock_fail)) return 0;
+    held = 1; active_lock = lock; return pdTRUE;
 }
 void xSemaphoreGive(void *lock) {
-    assert((lock == &mutex_object || lock == &frame_lock) && held);
-    held = 0; gives++;
+    assert((lock == &mutex_object || lock == &frame_lock) && held && active_lock == lock);
+    held = 0; active_lock = NULL; gives++;
 }
 #include "store.c"
 static void reset(void) {
     errors = warns = absent = open_error = count_error = alive_error = 0;
     creates = takes = gives = held = opens = closes = reads = read_fail = mutex_fail = lock_fail = 0;
+    frame_lock_fail = frame_read_fail = frame_map_fail = frame_reads = 0; active_lock = NULL;
     s_lock = NULL; count_value = 1; alive_value = 1;
     part.size = sizeof(flash);
     memset(flash, 0xFF, sizeof(flash));
@@ -918,7 +927,7 @@ int main(int argc, char **argv) {
         frame = (SRC / "frame.c").read_text()
         display = frame[frame.index("static int frame_display_slot_common("):]
         rule = (SRC / "local_rule.c").read_text()
-        execute = rule[rule.index("static int execute_rule(void)"):
+        execute = rule[rule.index("static bool minute_due("):
                        rule.index("static void worker(void *arg)")]
         display_mocks = r"""
 #include <stdbool.h>
@@ -929,6 +938,8 @@ typedef unsigned esp_partition_mmap_handle_t;
 static void *s_fb_mutex = &frame_lock;
 static uint16_t s_fw, s_fh;
 static int s_cursor, maps, unmaps, displays, sleeps, display_fail, sleep_fail;
+static int s_cron_minute = -1, s_cron_hour = -1;
+static uint64_t s_last_minute;
 static const uint8_t *mapped_source;
 static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
     return w == 768 && h == 552 && len == 105984;
@@ -937,7 +948,9 @@ static int esp_partition_mmap(const esp_partition_t *p, uint32_t off, uint32_t n
                              int type, const void **out, unsigned *handle) {
     assert(held && p == &part && n == STORE_SLOT_SZ && type == ESP_PARTITION_MMAP_DATA);
     assert(off <= part.size && n <= part.size - off);
-    maps++; mapped_source = flash + off + 16; *out = flash + off; *handle = 123;
+    maps++;
+    if (frame_map_fail) return -8;
+    mapped_source = flash + off + 16; *out = flash + off; *handle = 123;
     return ESP_OK;
 }
 static void esp_partition_munmap(unsigned handle) {
@@ -978,6 +991,30 @@ static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_fa
     assert(mapped_source == flash + 7 * STORE_SLOT_SZ + 16 && displays == 8);
     assert(!held && gives == takes && maps == unmaps && creates == 1);
     assert(!memcmp(flash, before, sizeof(flash)));
+    /* 故障只在完整CRC扫描成功后的frame准备阶段；同分钟不重试，下一分钟才恢复。 */
+    for (int failure = 0; failure < 3; failure++) {
+        reset(); alive_value = 0xA4; count_value = 3; s_cursor = 0; s_last_minute = 10;
+        maps = unmaps = displays = sleeps = display_fail = sleep_fail = 0;
+        frame_lock_fail = failure == 0;
+        frame_read_fail = failure == 1;
+        frame_map_fail = failure == 2;
+        assert(minute_due(11) && execute_rule() == ESP_FAIL && s_cursor == 0);
+        assert(errors == 1 && creates == 1 && opens == 1 && closes == 1);
+        assert(!held && !active_lock && !displays && !sleeps && !unmaps);
+        assert(frame_reads == (failure != 0) && maps == (failure == 2));
+        assert(takes == 2 && gives == (failure == 0 ? 1 : 2));
+        const int failed_reads = reads, failed_takes = takes;
+        assert(!minute_due(11) && reads == failed_reads && takes == failed_takes);
+        assert(!memcmp(flash, before, sizeof(flash)));
+
+        frame_lock_fail = frame_read_fail = frame_map_fail = 0;
+        assert(minute_due(12) && execute_rule() == ESP_OK && s_cursor == 1);
+        assert(mapped_source == flash + 5 * STORE_SLOT_SZ + 16);
+        assert(displays == 1 && sleeps == 1 && unmaps == 1 && maps == 1 + (failure == 2));
+        assert(creates == 1 && !held && !active_lock);
+        assert(gives == takes - (failure == 0) && !memcmp(flash, before, sizeof(flash)));
+    }
+    puts("P03 actual scan/frame preparation: lock/header/map failures, dedup and recovery PASS");
     puts("actual rotate -> readonly store/CRC/holes -> original frame/panel, cursor and failures PASS");
 """
         code = code.replace('#include "store.c"',
