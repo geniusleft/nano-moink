@@ -31,6 +31,7 @@
 
 #include <string.h>
 
+#define LOG_LOCAL_LEVEL ESP_LOG_WARN
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "nvs.h"
@@ -45,6 +46,12 @@ static const char *TAG = "store";
 #define KEY_CUR     "cur"
 #define KEY_WIDX    "widx"      /* R1.3.4 起不再维护（写指针恒等于 count） */
 #define KEY_ALIVE   "alive"     /* R1.3.4：物理槽有效位图，bit i = 槽 i 有效 */
+
+#define BOOT_FRAME_W     768u
+#define BOOT_FRAME_H     552u
+#define BOOT_HEADER_LEN  16u
+#define BOOT_PAYLOAD_LEN (BOOT_FRAME_W / 4u * BOOT_FRAME_H)
+#define BOOT_ENTRY_LEN   (BOOT_HEADER_LEN + BOOT_PAYLOAD_LEN)
 
 /* 帧头魔数（与 frame.h 的 FRAME_MAGIC0/1 一致，此处按值校验避免头文件耦合）。 */
 /* 槽内帧头魔数见 store.h（STORE_MAGIC0/1）。 */static const esp_partition_t *s_part;
@@ -245,9 +252,8 @@ void store_meta_set(int count, int cur)
 /* ---------------- 读写 ---------------- */
 
 /* CRC-16/CCITT-FALSE（与 frame.c 相同契约：poly 0x1021, init 0xFFFF）。 */
-static uint16_t st_crc16(const uint8_t *d, size_t n)
+static uint16_t st_crc16_update(uint16_t crc, const uint8_t *d, size_t n)
 {
-    uint16_t crc = 0xFFFF;
     for (size_t i = 0; i < n; i++) {
         crc ^= (uint16_t)d[i] << 8;
         for (int b = 0; b < 8; b++)
@@ -255,6 +261,128 @@ static uint16_t st_crc16(const uint8_t *d, size_t n)
                                  : (uint16_t)(crc << 1);
     }
     return crc;
+}
+
+static uint16_t st_crc16(const uint8_t *d, size_t n)
+{
+    return st_crc16_update(0xFFFF, d, n);
+}
+
+store_boot_result_t store_boot_discover(uint8_t *valid)
+{
+    if (!valid) {
+        ESP_LOGE(TAG, "boot candidate output missing");
+        return STORE_BOOT_ERROR;
+    }
+    *valid = 0;
+    s_alive = 0;
+    s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                     ESP_PARTITION_SUBTYPE_ANY, "store");
+    s_slots = s_part ? s_part->size / STORE_SLOT_SZ : 0;
+    if (s_slots > STORE_SLOT_MAX) s_slots = STORE_SLOT_MAX;
+    if (!s_slots) return STORE_BOOT_EMPTY;
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+    if (!s_lock) {
+        ESP_LOGE(TAG, "boot store mutex allocation failed");
+        return STORE_BOOT_ERROR;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        ESP_LOGE(TAG, "boot store lock timed out");
+        return STORE_BOOT_ERROR;
+    }
+
+    store_boot_result_t result = STORE_BOOT_EMPTY;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) goto done;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "boot store metadata open failed: %s", esp_err_to_name(err));
+        result = STORE_BOOT_ERROR;
+        goto done;
+    }
+    uint8_t count = 0, alive = 0;
+    esp_err_t count_err = nvs_get_u8(handle, KEY_COUNT, &count);
+    esp_err_t alive_err = nvs_get_u8(handle, KEY_ALIVE, &alive);
+    nvs_close(handle);
+    if ((count_err != ESP_OK && count_err != ESP_ERR_NVS_NOT_FOUND) ||
+        (alive_err != ESP_OK && alive_err != ESP_ERR_NVS_NOT_FOUND)) {
+        ESP_LOGE(TAG, "boot store metadata read failed: cnt=%s alive=%s",
+                 esp_err_to_name(count_err), esp_err_to_name(alive_err));
+        result = STORE_BOOT_ERROR;
+        goto done;
+    }
+    const uint8_t mask = (uint8_t)((1u << s_slots) - 1u);
+    /* alive存在且为0表示用户清空，绝不因cnt或裸Flash残留复活旧图。
+       只有缺alive的旧连续布局才从合法cnt在RAM推导，不写回任何元数据。 */
+    if (alive_err == ESP_ERR_NVS_NOT_FOUND) {
+        if (count > STORE_SLOT_MAX) {
+            ESP_LOGW(TAG, "boot legacy count out of range: %u", count);
+            goto done;
+        }
+        alive = (uint8_t)((1u << count) - 1u);
+    }
+    if ((alive & mask) != alive || count != st_popcount8(alive & mask))
+        ESP_LOGW(TAG, "boot metadata mismatch: cnt=%u alive=0x%02X slots=%lu; RAM only",
+                 count, alive, (unsigned long)s_slots);
+    s_alive = alive & mask;
+
+    uint8_t block[1024], header[BOOT_HEADER_LEN], candidates = 0;
+    int logical = 0;
+    for (uint32_t phys = 0; phys < s_slots; phys++) {
+        if (!(s_alive & (1u << phys))) continue;
+        const uint8_t bit = (uint8_t)(1u << logical++);
+        const uint32_t off = phys * STORE_SLOT_SZ;
+        /* 固定帧106000B必须同时落在本槽和真实分区内，不能信任旧头里的长度。 */
+        if (BOOT_ENTRY_LEN > STORE_SLOT_SZ || off > s_part->size ||
+            BOOT_ENTRY_LEN > s_part->size - off) {
+            ESP_LOGE(TAG, "boot slot %lu outside partition", (unsigned long)phys);
+            result = STORE_BOOT_ERROR;
+            goto done;
+        }
+        err = esp_partition_read(s_part, off, header, sizeof(header));
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "boot slot %lu header read failed: %s",
+                     (unsigned long)phys, esp_err_to_name(err));
+            result = STORE_BOOT_ERROR;
+            goto done;
+        }
+        const uint16_t w = (uint16_t)((header[4] << 8) | header[5]);
+        const uint16_t h = (uint16_t)((header[6] << 8) | header[7]);
+        const uint32_t len = ((uint32_t)header[8] << 24) |
+                            ((uint32_t)header[9] << 16) |
+                            ((uint32_t)header[10] << 8) | header[11];
+        if (header[0] != STORE_MAGIC0 || header[1] != STORE_MAGIC1 ||
+            header[2] != 1 || header[3] > 1 ||
+            w != BOOT_FRAME_W || h != BOOT_FRAME_H || len != BOOT_PAYLOAD_LEN ||
+            header[14] != 0 || header[15] != 0) {
+            ESP_LOGW(TAG, "boot slot %lu invalid frame header", (unsigned long)phys);
+            continue;
+        }
+        uint16_t crc = 0xFFFF;
+        for (uint32_t pos = 0; pos < BOOT_PAYLOAD_LEN; ) {
+            uint32_t n = BOOT_PAYLOAD_LEN - pos;
+            if (n > sizeof(block)) n = sizeof(block);
+            err = esp_partition_read(s_part, off + sizeof(header) + pos, block, n);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "boot slot %lu payload read failed: %s",
+                         (unsigned long)phys, esp_err_to_name(err));
+                result = STORE_BOOT_ERROR;
+                goto done;
+            }
+            crc = st_crc16_update(crc, block, n);
+            pos += n;
+        }
+        if (crc != (uint16_t)((header[12] << 8) | header[13])) {
+            ESP_LOGW(TAG, "boot slot %lu CRC mismatch", (unsigned long)phys);
+            continue;
+        }
+        candidates |= bit;
+    }
+    *valid = candidates;
+    result = candidates ? STORE_BOOT_READY : STORE_BOOT_EMPTY;
+done:
+    xSemaphoreGive(s_lock);
+    return result;
 }
 
 /* 写载荷。from_flash=1 时源在 flash 映射区：spi_flash_write 会关 cache，

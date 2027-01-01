@@ -68,6 +68,10 @@ int frame_partial_set_rot(int rot);
    与传图/残影清理共用帧锁。成功返回 0，空/坏槽或几何不符返回非 0。 */
 int frame_display_slot(int slot);
 
+/* P02首图沿用整帧显示；started仅在调用屏驱动前置true。
+   准备阶段失败可报告后回落默认，驱动/收尾失败不得补刷。 */
+int frame_display_boot_slot(int slot, bool *started);
+
 /* ---------------- R1.4.0：流式帧落点（替代 120 KB 静态缓冲） ----------------
  *
  * 帧不再驻留 RAM：上传/远程下载都「边收边写」flash 里的 scratch 分区，

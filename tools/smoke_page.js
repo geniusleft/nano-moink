@@ -652,10 +652,11 @@ const storeH = fs.readFileSync(path.join(__dirname, "..", "src", "store.h"), "ut
 const contract = fs.readFileSync(path.join(__dirname, "..", "docs", "CONTRACT.md"), "utf8");
 
 const appMain = mainC.slice(mainC.indexOf("void app_main(void)"));
-ok("P01 旧轮播 Web 路由退出，共享store保留但首图不读取图库",
+ok("P02 旧轮播 Web 路由退出，首图只调用只读图库入口",
    !/\.uri\s*=\s*"\/api\/carousel\//.test(mainC)
    && componentCmake.indexOf('"store.c"') >= 0
    && !/\bstore_init\s*\(/.test(appMain)
+   && /\bstore_boot_discover\s*\(/.test(appMain)
    && /\bboot_card_show\s*\(/.test(appMain));
 ok("P0 旧 HTTP 路由容量配置退出，无路由注册",
    !/\bHTTPD_MAX_URI\b|max_uri_handlers|\bhttpd_register_uri_handler\s*\(/.test(mainC));
@@ -726,7 +727,7 @@ ok("R1.3.2 固件侧：旧「唤醒即切图 / pending 未清」逻辑已移除"
    mainC.indexOf("bool pending = s_woken_by_btn") < 0
    && mainC.indexOf("waiting") < 0
    && mainC.indexOf("btn: single click (wake only)") >= 0);
-ok("P01 启动不创建旧任务，驱动和frame就绪后只提交一次首图",
+ok("P02 启动不创建旧任务，驱动和frame就绪后选择壁纸或默认",
    !/\bxTaskCreate\s*\(/.test(appMain)
    && appMain.indexOf("epd_init()") < appMain.indexOf("if (frame_init() != 0) return;")
    && appMain.indexOf("if (frame_init() != 0) return;") < appMain.indexOf("boot_card_show()")

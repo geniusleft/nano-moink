@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P01 host checks: real canvas/fb rendering, startup gates and read-only NVS."""
+"""P01/P02 host checks: rendering, startup gates and read-only stored candidates."""
 import binascii
 import os
 from pathlib import Path
@@ -162,6 +162,12 @@ static struct { int panel, vrot, wake_s, wake_show, net_on, auto_on; } cfg;
 static int nvs_error, settings_error, power_error, epd_error, panel_error, frame_error, card_error;
 static int card_calls, frame_calls, warns, errors, lock_calls, monitor_calls;
 static int selected_panel, selected_vrot, wake_bits;
+typedef enum { STORE_BOOT_ERROR = -1, STORE_BOOT_READY = 0, STORE_BOOT_EMPTY = 1 } store_boot_result_t;
+#define STORE_SLOT_MAX 8u
+static store_boot_result_t discovery_result = STORE_BOOT_EMPTY;
+static uint8_t valid_bits;
+static uint32_t random_value;
+static int discovery_calls, random_calls, stored_calls, stored_slot, stored_error, display_started;
 #define ESP_LOGE(tag, ...) ((void)(tag), errors++)
 #define ESP_LOGW(tag, ...) ((void)(tag), warns++)
 static void power_lock_gpio_init(void) {}
@@ -183,12 +189,22 @@ static int epd_set_panel(int p) { selected_panel = p; return panel_error; }
 static void epd_set_vrot(bool on) { selected_vrot = on; }
 static int frame_init(void) { frame_calls++; return frame_error; }
 static int boot_card_show(void) { card_calls++; return card_error; }
+static store_boot_result_t store_boot_discover(uint8_t *valid) {
+    discovery_calls++; *valid = valid_bits; return discovery_result;
+}
+static uint32_t esp_random(void) { random_calls++; return random_value; }
+static int frame_display_boot_slot(int slot, bool *started) {
+    stored_calls++; stored_slot = slot; *started = display_started; return stored_error;
+}
 """
 
 STARTUP_CASES = r"""
 static void reset(void) {
     nvs_error = settings_error = power_error = epd_error = panel_error = frame_error = card_error = 0;
     card_calls = frame_calls = warns = errors = lock_calls = monitor_calls = 0;
+    discovery_result = STORE_BOOT_EMPTY;
+    valid_bits = 0; random_value = 0;
+    discovery_calls = random_calls = stored_calls = stored_error = display_started = 0;
 }
 int main(void) {
     cfg.panel = 1; cfg.vrot = 1;
@@ -219,6 +235,22 @@ int main(void) {
     assert(card_calls == 0 && frame_calls == 1 && monitor_calls == 1);
     reset(); card_error = -1; app_main();
     assert(card_calls == 1 && frame_calls == 1);
+    for (unsigned pick = 0; pick < 6; pick++) {
+        reset(); discovery_result = STORE_BOOT_READY; valid_bits = 0x85; random_value = pick;
+        app_main();
+        const int slots[] = {0, 2, 7};
+        assert(stored_slot == slots[pick % 3] && stored_calls == 1 && card_calls == 0);
+        assert(discovery_calls == 1 && random_calls == 1 && errors == 0);
+    }
+    reset(); discovery_result = STORE_BOOT_READY; valid_bits = 0x80; random_value = UINT32_MAX;
+    app_main(); assert(stored_slot == 7 && stored_calls == 1 && card_calls == 0);
+    reset(); discovery_result = STORE_BOOT_ERROR; valid_bits = 1;
+    app_main();
+    assert(errors == 1 && card_calls == 1 && stored_calls == 0 && random_calls == 0);
+    reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1; stored_error = -1;
+    app_main(); assert(errors == 1 && card_calls == 1 && stored_calls == 1);
+    reset(); discovery_result = STORE_BOOT_READY; valid_bits = 1; stored_error = -1; display_started = 1;
+    app_main(); assert(errors == 1 && card_calls == 0 && stored_calls == 1);
 }
 """
 
@@ -300,6 +332,270 @@ class BootCardTests(unittest.TestCase):
                         main.index('#include "esp_log.h"'))
         startup = main[main.index("void app_main(void)"):]
         self.compile_run(STARTUP_TEST + startup + STARTUP_CASES)
+
+    def test_actual_readonly_store_candidates(self):
+        (self.work / "esp_err.h").write_text(ERR_HEADER)
+        (self.work / "esp_log.h").write_text("""
+#define ESP_LOG_WARN 2
+#define ESP_LOGE(tag, ...) ((void)(tag), errors++)
+#define ESP_LOGW(tag, ...) ((void)(tag), warns++)
+#define ESP_LOGI(tag, ...) ((void)(tag))
+""")
+        (self.work / "esp_partition.h").write_text("""
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+typedef struct { uint32_t size, address; } esp_partition_t;
+#define ESP_PARTITION_TYPE_DATA 1
+#define ESP_PARTITION_SUBTYPE_ANY 0
+const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name);
+esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *data, size_t n);
+esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const void *data, size_t n);
+esp_err_t esp_partition_erase_range(const esp_partition_t *p, size_t off, size_t n);
+""")
+        (self.work / "nvs_flash.h").write_text('#include "esp_err.h"\n')
+        (self.work / "nvs.h").write_text("""
+#pragma once
+#include <stdint.h>
+#include "esp_err.h"
+typedef int nvs_handle_t;
+#define NVS_READONLY 0
+#define NVS_READWRITE 1
+esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle);
+esp_err_t nvs_get_u8(nvs_handle_t handle, const char *key, uint8_t *value);
+void nvs_close(nvs_handle_t handle);
+esp_err_t nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value);
+esp_err_t nvs_commit(nvs_handle_t handle);
+""")
+        (self.work / "freertos").mkdir()
+        (self.work / "freertos/FreeRTOS.h").write_text(
+            '#define pdTRUE 1\n#define pdMS_TO_TICKS(n) (n)\n')
+        (self.work / "freertos/semphr.h").write_text("""
+typedef void *SemaphoreHandle_t;
+SemaphoreHandle_t xSemaphoreCreateMutex(void);
+int xSemaphoreTake(SemaphoreHandle_t lock, int timeout);
+void xSemaphoreGive(SemaphoreHandle_t lock);
+""")
+        payload = bytes((i * 37 + i // 192) & 255 for i in range(105984))
+        fixture = self.work / "stored.bin"
+        fixture.write_bytes(struct.pack(">BBBBHHIHH", 0xA5, 0x5A, 1, 1,
+                                        768, 552, len(payload),
+                                        binascii.crc_hqx(payload, 0xFFFF), 0) + payload)
+        code = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "store.h"
+#include "nvs.h"
+#include "freertos/FreeRTOS.h"
+static int errors, warns, absent, open_error, count_error, alive_error;
+static int creates, takes, gives, held, opens, closes, reads, read_fail, mutex_fail, lock_fail;
+static uint8_t count_value, alive_value;
+static uint8_t flash[8 * STORE_SLOT_SZ], before[sizeof(flash)], fixture[106000];
+static esp_partition_t part;
+static int mutex_object;
+const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *name) {
+    assert(type == ESP_PARTITION_TYPE_DATA && subtype == ESP_PARTITION_SUBTYPE_ANY);
+    assert(!strcmp(name, "store")); return absent ? NULL : &part;
+}
+esp_err_t esp_partition_read(const esp_partition_t *p, size_t off, void *data, size_t n) {
+    assert(held && p == &part && off <= part.size && n <= part.size - off && n <= 1024);
+    reads++; if (reads == read_fail) return -8;
+    memcpy(data, flash + off, n); return ESP_OK;
+}
+esp_err_t esp_partition_write(const esp_partition_t *p, size_t off, const void *data, size_t n) {
+    (void)p; (void)off; (void)data; (void)n; abort();
+}
+esp_err_t esp_partition_erase_range(const esp_partition_t *p, size_t off, size_t n) {
+    (void)p; (void)off; (void)n; abort();
+}
+esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle) {
+    assert(held && !strcmp(name, "store") && mode == NVS_READONLY);
+    opens++; *handle = 1; return open_error;
+}
+esp_err_t nvs_get_u8(nvs_handle_t handle, const char *key, uint8_t *value) {
+    assert(held && handle == 1);
+    if (!strcmp(key, "cnt")) {
+        if (!count_error) *value = count_value;
+        return count_error;
+    }
+    assert(!strcmp(key, "alive"));
+    if (!alive_error) *value = alive_value;
+    return alive_error;
+}
+void nvs_close(nvs_handle_t handle) { assert(held && handle == 1); closes++; }
+esp_err_t nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value) {
+    (void)handle; (void)key; (void)value; abort();
+}
+esp_err_t nvs_commit(nvs_handle_t handle) { (void)handle; abort(); }
+void *xSemaphoreCreateMutex(void) { creates++; return mutex_fail ? NULL : &mutex_object; }
+int xSemaphoreTake(void *lock, int timeout) {
+    assert(lock == &mutex_object && timeout == 5000 && !held);
+    takes++; if (lock_fail) return 0; held = 1; return pdTRUE;
+}
+void xSemaphoreGive(void *lock) { assert(lock == &mutex_object && held); held = 0; gives++; }
+#include "store.c"
+static void reset(void) {
+    errors = warns = absent = open_error = count_error = alive_error = 0;
+    creates = takes = gives = held = opens = closes = reads = read_fail = mutex_fail = lock_fail = 0;
+    s_lock = NULL; count_value = 1; alive_value = 1;
+    part.size = sizeof(flash);
+    memset(flash, 0xFF, sizeof(flash));
+    for (unsigned i = 0; i < 8; i++) memcpy(flash + i * STORE_SLOT_SZ, fixture, sizeof(fixture));
+    memcpy(before, flash, sizeof(flash));
+}
+static void check(store_boot_result_t expected, uint8_t bits) {
+    uint8_t valid = 0xFF;
+    assert(store_boot_discover(&valid) == expected && valid == bits);
+    assert(!held && gives == takes - !!lock_fail);
+    assert(closes == opens - !!open_error);
+    assert(!memcmp(flash, before, sizeof(flash)));
+}
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    FILE *f = fopen(argv[1], "rb");
+    assert(f && fread(fixture, 1, sizeof(fixture), f) == sizeof(fixture));
+    assert(fclose(f) == 0);
+    reset(); check(STORE_BOOT_READY, 1); assert(reads == 105 && errors == 0 && warns == 0);
+    assert(store_slot_phys(0) == 0 && store_slot_phys(1) == -1);
+    reset(); absent = 1; check(STORE_BOOT_EMPTY, 0); assert(!takes && !opens && !reads);
+    reset(); part.size = STORE_SLOT_SZ - 1; check(STORE_BOOT_EMPTY, 0); assert(!reads && !opens);
+    reset(); open_error = ESP_ERR_NVS_NOT_FOUND;
+    check(STORE_BOOT_EMPTY, 0); assert(!reads && !errors);
+    reset(); count_error = alive_error = ESP_ERR_NVS_NOT_FOUND;
+    check(STORE_BOOT_EMPTY, 0); assert(!reads && !errors);
+    reset(); count_value = 8; alive_value = 0;
+    check(STORE_BOOT_EMPTY, 0); assert(!reads && !errors && warns);
+    reset(); count_value = 3; alive_error = ESP_ERR_NVS_NOT_FOUND;
+    check(STORE_BOOT_READY, 7); assert(store_slot_phys(2) == 2 && reads == 315);
+    reset(); count_value = 9; alive_error = ESP_ERR_NVS_NOT_FOUND;
+    check(STORE_BOOT_EMPTY, 0); assert(!reads && warns && !errors);
+    reset(); count_value = 255; alive_value = 4;
+    check(STORE_BOOT_READY, 1); assert(store_slot_phys(0) == 2 && warns && !errors);
+    reset(); alive_value = 0xA4;
+    check(STORE_BOOT_READY, 7);
+    assert(store_slot_phys(0) == 2 && store_slot_phys(1) == 5 && store_slot_phys(2) == 7 && warns);
+    reset(); alive_value = 0xA4; flash[2 * STORE_SLOT_SZ] = 0;
+    memcpy(before, flash, sizeof(flash));
+    check(STORE_BOOT_READY, 6); assert(store_slot_phys(1) == 5 && warns && !errors);
+    reset(); part.size = 2 * STORE_SLOT_SZ + 100; alive_value = 0xFF; count_value = 8;
+    check(STORE_BOOT_READY, 3); assert(store_slots() == 2 && reads == 210 && warns);
+    reset(); part.size = 2 * STORE_SLOT_SZ; count_value = 3; alive_error = ESP_ERR_NVS_NOT_FOUND;
+    check(STORE_BOOT_READY, 3); assert(warns && reads == 210);
+    reset(); part.size = sizeof(flash) + STORE_SLOT_SZ; count_value = 8; alive_value = 0xFF;
+    check(STORE_BOOT_READY, 0xFF); assert(store_slots() == 8 && reads == 840);
+    const int bad_fields[] = {0, 1, 2, 3, 4, 6, 8, 14, 15};
+    for (unsigned i = 0; i < sizeof(bad_fields) / sizeof(bad_fields[0]); i++) {
+        reset(); flash[bad_fields[i]] ^= 0x80; memcpy(before, flash, sizeof(flash));
+        check(STORE_BOOT_EMPTY, 0); assert(reads == 1 && warns && !errors);
+    }
+    reset(); flash[2] = 2; memcpy(before, flash, sizeof(flash));
+    check(STORE_BOOT_EMPTY, 0); assert(reads == 1 && warns);
+    const int bad_payload[] = {16, 16 + 50000, 105999};
+    for (unsigned i = 0; i < sizeof(bad_payload) / sizeof(bad_payload[0]); i++) {
+        reset(); flash[bad_payload[i]] ^= 1; memcpy(before, flash, sizeof(flash));
+        check(STORE_BOOT_EMPTY, 0); assert(reads == 105 && warns && !errors);
+    }
+    reset(); mutex_fail = 1; check(STORE_BOOT_ERROR, 0); assert(errors && !takes && !opens);
+    reset(); lock_fail = 1; check(STORE_BOOT_ERROR, 0); assert(errors && !gives && !opens);
+    reset(); open_error = -8; check(STORE_BOOT_ERROR, 0); assert(errors && !reads);
+    reset(); count_error = -8; check(STORE_BOOT_ERROR, 0); assert(errors && !reads);
+    reset(); alive_error = -8; check(STORE_BOOT_ERROR, 0); assert(errors && !reads);
+    const int failures[] = {1, 2, 105, 106};
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        reset(); alive_value = 3; count_value = 2; read_fail = failures[i];
+        check(STORE_BOOT_ERROR, 0); assert(errors && reads == failures[i]);
+    }
+    puts("real store: readonly metadata, holes/capacity, complete CRC, bad slots and I/O separation PASS");
+}
+"""
+        self.compile_run(code, args=(fixture,))
+
+    def test_actual_stored_display_failure_phase(self):
+        frame = (SRC / "frame.c").read_text()
+        display = frame[frame.index("static int frame_display_slot_common("):]
+        mocks = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdint.h>
+#define ESP_OK 0
+#define pdTRUE 1
+#define pdMS_TO_TICKS(n) (n)
+#define STORE_MAGIC0 0xA5
+#define STORE_MAGIC1 0x5A
+#define STORE_SLOT_SZ 131072u
+#define ESP_PARTITION_MMAP_DATA 0
+typedef struct { unsigned size; } esp_partition_t;
+typedef unsigned esp_partition_mmap_handle_t;
+static esp_partition_t partition = {8 * STORE_SLOT_SZ};
+static const char *TAG = "frame";
+static void *s_fb_mutex = &partition;
+static uint16_t s_fw, s_fh;
+static uint8_t header[16] = {0xA5, 0x5A, 1, 1, 3, 0, 2, 40, 0, 1, 158, 0};
+static int errors, takes, gives, maps, unmaps, displays, sleeps, held;
+static int lock_error, missing, read_error, map_error, driver_error, sleep_error;
+#define ESP_LOGE(tag, ...) ((void)(tag), errors++)
+static int xSemaphoreTake(void *lock, int timeout) {
+    assert(lock == &partition && timeout == 5000 && !held);
+    takes++; if (lock_error) return 0; held = 1; return pdTRUE;
+}
+static void xSemaphoreGive(void *lock) { assert(lock == &partition && held); held = 0; gives++; }
+static const esp_partition_t *store_part(void) { return missing ? NULL : &partition; }
+static int store_slot_phys(int slot) { assert(slot == 1); return 5; }
+static int esp_partition_read(const esp_partition_t *p, uint32_t off, void *out, size_t n) {
+    assert(held && p == &partition && off == 5 * STORE_SLOT_SZ && n == 16);
+    if (read_error) return -1; __builtin_memcpy(out, header, n); return 0;
+}
+static bool epd_frame_geom_ok(uint16_t w, uint16_t h, uint32_t len) {
+    return w == 768 && h == 552 && len == 105984;
+}
+static int esp_partition_mmap(const esp_partition_t *p, uint32_t off, uint32_t n,
+                             int type, const void **out, unsigned *handle) {
+    assert(held && p == &partition && off == 5 * STORE_SLOT_SZ && n == STORE_SLOT_SZ);
+    assert(type == ESP_PARTITION_MMAP_DATA); maps++;
+    if (map_error) return -1; *out = header; *handle = 123; return 0;
+}
+static void esp_partition_munmap(unsigned handle) { assert(held && handle == 123); unmaps++; }
+static int epd_display_2bpp_wh(const uint8_t *p, uint16_t w, uint16_t h) {
+    assert(held && p == header + 16 && w == 768 && h == 552);
+    displays++; return driver_error;
+}
+static int epd_panel_deep_sleep(void) { assert(!held); sleeps++; return sleep_error; }
+"""
+        cases = r"""
+static void reset(void) {
+    errors = takes = gives = maps = unmaps = displays = sleeps = held = 0;
+    lock_error = missing = read_error = map_error = driver_error = sleep_error = 0;
+}
+int main(void) {
+    bool started = true;
+    reset(); lock_error = 1;
+    assert(frame_display_boot_slot(1, &started) != 0 && !started && errors && !gives && !displays);
+    reset(); missing = 1;
+    assert(frame_display_boot_slot(1, &started) != 0 && !started && gives == 1 && !displays);
+    reset(); read_error = 1;
+    assert(frame_display_boot_slot(1, &started) != 0 && !started && gives == 1 && !maps);
+    reset(); map_error = 1;
+    assert(frame_display_boot_slot(1, &started) != 0 && !started && maps == 1 && !unmaps && gives == 1);
+    reset(); driver_error = -1;
+    assert(frame_display_boot_slot(1, &started) != 0 && started && displays == 1 && !sleeps);
+    assert(unmaps == 1 && gives == 1);
+    reset(); sleep_error = -1;
+    assert(frame_display_boot_slot(1, &started) != 0 && started && displays == 1 && sleeps == 1);
+    assert(unmaps == 1 && gives == 1);
+    reset();
+    assert(frame_display_boot_slot(1, &started) == 0 && started && displays == 1 && sleeps == 1);
+    assert(unmaps == 1 && gives == 1 && !errors);
+    reset();
+    assert(frame_display_slot(1) == 0 && displays == 1 && sleeps == 1 && gives == 1);
+    puts("real stored display: prepare/display phase, single map release and panel sleep PASS");
+}
+"""
+        self.compile_run(mocks + display + cases)
 
     def test_actual_power_wake_gpio_failure(self):
         power = (SRC / "power.c").read_text()

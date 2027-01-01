@@ -1,8 +1,8 @@
 /*
  * 墨印 · MoInk — 固件主装配（R 系列，重构版）
  *
- * 职责一句话：通电显示内置指导图与稳定ID，保留图片及电源底座。
- * P01启动不联网、不启动旧显示消费者；AP、旧Web、应用OTA已退出。
+ * 职责一句话：通电只读发现壁纸，空库回落内置指导图，保留图片及电源底座。
+ * 启动不联网、不启动旧显示消费者；AP、旧Web、应用OTA已退出。
  *
  * 模块分工：
  *   epd_drv   屏驱动（A0/A1；引脚 R1.2.2 起运行时可配）
@@ -27,6 +27,7 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -1447,7 +1448,29 @@ void app_main(void)
     if (frame_init() != 0) return;
     /* 不启动screen/weather、STA或button/frame/display消费者，避免旧NVS设置
        与按键事件覆盖首图。共享源码暂留；app_main返回后FreeRTOS继续常驻。 */
-    /* 此处是P01最后的启动就绪点：NVS/供电/EPD/frame已初始化成功才显示started；
-       不表示尚未执行的整帧提交已成功，也不等待未启用的网络或后台业务。 */
+    /* P02只读发现不调用会自愈落盘的store_init；空库/坏槽走P01默认。
+       真正读取错误按owner的report_and_fallback_default策略明确报告后回落。 */
+    uint8_t valid = 0;
+    store_boot_result_t found = store_boot_discover(&valid);
+    if (found == STORE_BOOT_ERROR) {
+        ESP_LOGE(TAG, "boot wallpaper discovery failed; using default");
+    } else if (found == STORE_BOOT_READY) {
+        unsigned count = 0;
+        for (unsigned i = 0; i < STORE_SLOT_MAX; i++)
+            if (valid & (1u << i)) count++;
+        unsigned choice = esp_random() % count;
+        int slot = 0;
+        for (; slot < (int)STORE_SLOT_MAX; slot++) {
+            if (!(valid & (1u << slot))) continue;
+            if (choice-- == 0) break;
+        }
+        /* 第1轮只接通已校验原图的一次显示；ID/时间局部合成留待复审后下一切片。 */
+        bool started = false;
+        int r = frame_display_boot_slot(slot, &started);
+        if (r == 0) return;
+        ESP_LOGE(TAG, "boot wallpaper %s failed: %d",
+                 started ? "display" : "preparation", r);
+        if (started) return;
+    }
     if (boot_card_show() != 0) return;
 }
