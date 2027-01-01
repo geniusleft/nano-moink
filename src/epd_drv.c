@@ -154,25 +154,40 @@ static esp_err_t spi_tx(const uint8_t *data, size_t len)
 /* 命令字节（DC 低），可选数据字节（DC 高），CS 手动。 */
 static esp_err_t epd_cmd(uint8_t cmd, const uint8_t *data, size_t len)
 {
-    esp_err_t err;
-    gpio_set_level(s_pin_dc, 0);
-    gpio_set_level(s_pin_cs, 0);
-    err = spi_tx(&cmd, 1);
+    esp_err_t err = gpio_set_level(s_pin_dc, 0);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 0);
+    if (err == ESP_OK) err = spi_tx(&cmd, 1);
     if (err == ESP_OK && len > 0) {
-        gpio_set_level(s_pin_dc, 1);
-        err = spi_tx(data, len);
+        err = gpio_set_level(s_pin_dc, 1);
+        if (err == ESP_OK) err = spi_tx(data, len);
     }
-    gpio_set_level(s_pin_cs, 1);
+    /* 失败也尝试释放CS；清理错误单独报告，不能覆盖最早的事务失败。 */
+    esp_err_t release_err = gpio_set_level(s_pin_cs, 1);
+    if (release_err != ESP_OK)
+        ESP_LOGE(TAG, "command 0x%02X CS release failed: %s",
+                 (unsigned)cmd, esp_err_to_name(release_err));
+    if (err == ESP_OK) err = release_err;
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "command 0x%02X failed: %s", (unsigned)cmd, esp_err_to_name(err));
     return err;
 }
 
-static void epd_reset(void)
+static int epd_reset(void)
 {
     vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(s_pin_rst, 0);
+    esp_err_t err = gpio_set_level(s_pin_rst, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD reset low failed: %s", esp_err_to_name(err));
+        return -1;
+    }
     vTaskDelay(pdMS_TO_TICKS(40));
-    gpio_set_level(s_pin_rst, 1);
+    err = gpio_set_level(s_pin_rst, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD reset high failed: %s", esp_err_to_name(err));
+        return -1;
+    }
     vTaskDelay(pdMS_TO_TICKS(50));
+    return 0;
 }
 
 static int epd_wait_busy(uint32_t timeout_ms)
@@ -197,8 +212,7 @@ static int epd_wait_busy(uint32_t timeout_ms)
  * >14 s 时 0x02 会在波形中途断电（画面截断/发灰）。参考项目
  * panyihang/3.98Inch-ESP32C3-EPD 的 epd_wait_drive() 用的是等下降沿，这里照做。
  *
- * 没等到下降沿不当失败（可能是极快的局部刷新或 BUSY 常高），退回普通等释放，
- * 由 busy_ms 超时兜底 —— 宁可按老路走完，也不要在半路丢掉一次刷新。
+ * 没等到下降沿不能证明驱动已执行；BUSY常高也必须返回失败，不能假报刷新成功。
  */
 static int epd_wait_drive(uint32_t edge_ms, uint32_t busy_ms)
 {
@@ -206,9 +220,9 @@ static int epd_wait_drive(uint32_t edge_ms, uint32_t busy_ms)
     while (gpio_get_level(s_pin_busy) != 0) {
         int64_t waited_us = esp_timer_get_time() - t0;
         if (waited_us > (int64_t)edge_ms * 1000) {
-            ESP_LOGW(TAG, "no BUSY falling edge within %lu ms (BUSY=%d), wait release",
+            ESP_LOGE(TAG, "no BUSY falling edge within %lu ms (BUSY=%d)",
                      (unsigned long)edge_ms, gpio_get_level(s_pin_busy));
-            return epd_wait_busy(busy_ms);
+            return -1;
         }
         /* 前 10 ms 密集采样，之后交给 RTOS 让出 CPU */
         if (waited_us < 10000) esp_rom_delay_us(50);
@@ -220,7 +234,7 @@ static int epd_wait_drive(uint32_t edge_ms, uint32_t busy_ms)
 /* ---- panel commands ---- */
 
 /* 部分窗设置，与参考驱动完全一致。 */
-static void epd_set_window(int width, int ys, int ye)
+static int epd_set_window(int width, int ys, int ye)
 {
     uint8_t d[9] = {
         0x00, 0x00,
@@ -229,26 +243,27 @@ static void epd_set_window(int width, int ys, int ye)
         (uint8_t)((ye >> 8) & 0xFF), (uint8_t)(ye & 0xFF),
         0x01,
     };
-    epd_cmd(0x83, d, sizeof(d));
+    return epd_cmd(0x83, d, sizeof(d)) == ESP_OK ? 0 : -1;
 }
 
 /* 长 A1 初始化块辅助宏（命令 + N 数据字节）。 */
-#define EPD_C1(c, a)      do { uint8_t d[1] = { (a) }; epd_cmd((c), d, 1); } while (0)
-#define EPD_C2(c, a, b)   do { uint8_t d[2] = { (a), (b) }; epd_cmd((c), d, 2); } while (0)
-#define EPD_C3(c, a, b, e) do { uint8_t d[3] = { (a), (b), (e) }; epd_cmd((c), d, 3); } while (0)
+#define EPD_C1(c, a)      do { uint8_t d[1] = { (a) }; if (epd_cmd((c), d, 1) != ESP_OK) return -1; } while (0)
+#define EPD_C2(c, a, b)   do { uint8_t d[2] = { (a), (b) }; if (epd_cmd((c), d, 2) != ESP_OK) return -1; } while (0)
+#define EPD_C3(c, a, b, e) do { uint8_t d[3] = { (a), (b), (e) }; if (epd_cmd((c), d, 3) != ESP_OK) return -1; } while (0)
 #define EPD_C4(c, a, b, e, f) do { uint8_t d[4] = { (a), (b), (e), (f) }; \
-                                   epd_cmd((c), d, 4); } while (0)
+                                   if (epd_cmd((c), d, 4) != ESP_OK) return -1; } while (0)
 #define EPD_C6(c, a, b, e, f, g, i) do { uint8_t d[6] = { (a),(b),(e),(f),(g),(i) }; \
-                                         epd_cmd((c), d, 6); } while (0)
+                                         if (epd_cmd((c), d, 6) != ESP_OK) return -1; } while (0)
 
 /*
  * A1 初始化，1:1 移植自 InkSight 华为 A1 适配（EPD_PANEL_38_JD79665_BWRY）。
  * 顺序不可乱：0xAA 解锁扩展寄存器，0x65/0x84 配置级联，0x83 必须在 0x04 上电前布防。
  */
-static void epd_panel_init_a1(void)
+static int epd_panel_init_a1(void)
 {
-    epd_reset();
-    epd_wait_busy(BUSY_TIMEOUT_LONG_MS);
+    /* 复位脚失败不能继续配置控制器，否则后续SPI成功也不代表面板已初始化。 */
+    if (epd_reset() != 0) return -1;
+    if (epd_wait_busy(BUSY_TIMEOUT_LONG_MS) != 0) return -1;
     vTaskDelay(pdMS_TO_TICKS(30));
 
     EPD_C6(0xAA, 0x49, 0x55, 0x20, 0x08, 0x09, 0x18);
@@ -266,14 +281,14 @@ static void epd_panel_init_a1(void)
     int tres_w = s_out_w;               /* 恒 768（A1 顺序直写） */
     uint8_t tres[4] = { (uint8_t)(tres_w >> 8), (uint8_t)(tres_w & 0xFF),
                         (uint8_t)(h_active >> 8), (uint8_t)(h_active & 0xFF) };
-    epd_cmd(0x61, tres, 4);             /* TRES */
+    if (epd_cmd(0x61, tres, 4) != ESP_OK) return -1; /* TRES */
 
     EPD_C4(0x65, 0x10, 0x00, 0x20, 0x00);
     EPD_C1(0xE3, 0x2F);
     EPD_C1(0x84, 0x01);                 /* 级联配置 */
-    epd_set_window(tres_w, 0, h_active - 1);
-    epd_cmd(0x04, NULL, 0);             /* 上电 */
-    epd_wait_busy(BUSY_TIMEOUT_LONG_MS);
+    if (epd_set_window(tres_w, 0, h_active - 1) != 0) return -1;
+    if (epd_cmd(0x04, NULL, 0) != ESP_OK) return -1; /* 上电 */
+    return epd_wait_busy(BUSY_TIMEOUT_LONG_MS);
 }
 
 static int epd_panel_init(void)
@@ -286,18 +301,17 @@ static int epd_panel_init(void)
                         (uint8_t)(s_prof->h >> 8), (uint8_t)(s_prof->h & 0xFF) };
     uint8_t z = 0x00;
 
-    epd_reset();
+    if (epd_reset() != 0) return -1;
     if (epd_wait_busy(BUSY_TIMEOUT_INIT_MS) != 0) return -1;
     vTaskDelay(pdMS_TO_TICKS(30));
 
     if (s_prof->linear) {
-        epd_panel_init_a1();
-        return 0;
+        return epd_panel_init_a1();
     }
 
-    epd_cmd(0x00, psr, 1);        /* PSR */
-    epd_cmd(0x61, tres, 4);       /* TRES w x h */
-    epd_cmd(0x04, &z, 0);         /* 上电 */
+    if (epd_cmd(0x00, psr, 1) != ESP_OK) return -1; /* PSR */
+    if (epd_cmd(0x61, tres, 4) != ESP_OK) return -1; /* TRES w x h */
+    if (epd_cmd(0x04, &z, 0) != ESP_OK) return -1;  /* 上电 */
     if (epd_wait_busy(BUSY_TIMEOUT_REFRESH_MS) != 0) return -1;
     return 0;
 }
@@ -336,15 +350,14 @@ static int epd_write_frame_a1_seq552(const uint8_t *buf)
     const int W = EPD_A1_W, H = EPD_A1_H, RB = EPD_A1_W / 4;   /* 768 / 552 / 192 */
     uint8_t z = 0x00;
 
-    epd_cmd(0x04, &z, 0);                       /* 上电（同参考驱动顺序） */
+    if (epd_cmd(0x04, &z, 0) != ESP_OK) return -1; /* 上电（同参考驱动顺序） */
     if (epd_wait_busy(BUSY_TIMEOUT_REFRESH_MS) != 0) return -1;
 
-    epd_set_window(W, 0, H - 1);                /* 窗口 (0..767, 0..551) */
-    epd_cmd(0x10, NULL, 0);                     /* 写 RAM */
+    if (epd_set_window(W, 0, H - 1) != 0) return -1; /* 窗口 (0..767, 0..551) */
+    if (epd_cmd(0x10, NULL, 0) != ESP_OK) return -1;  /* 写 RAM */
 
-    gpio_set_level(s_pin_dc, 1);
-    gpio_set_level(s_pin_cs, 0);
-    esp_err_t err = ESP_OK;
+    esp_err_t err = gpio_set_level(s_pin_dc, 1);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 0);
     for (int j = 0; j < H && err == ESP_OK; j++) {
         /* 默认（vrot 关）：缓冲自下而上存储，面板第 j 行取缓冲第 H-1-j 行并整行镜像。
            vrot 开：面板自带的那次 180° 与用户的 180° 相抵 → 直写。 */
@@ -355,7 +368,11 @@ static int epd_write_frame_a1_seq552(const uint8_t *buf)
             err = spi_tx(row, RB);
         }
     }
-    gpio_set_level(s_pin_cs, 1);
+    /* 像素门控失败也释放CS；保留最早错误，释放失败不能假报整帧写入成功。 */
+    esp_err_t release_err = gpio_set_level(s_pin_cs, 1);
+    if (release_err != ESP_OK)
+        ESP_LOGE(TAG, "frame CS release failed: %s", esp_err_to_name(release_err));
+    if (err == ESP_OK) err = release_err;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SPI tx failed: %s", esp_err_to_name(err));
         return -1;
@@ -375,7 +392,7 @@ static int epd_write_frame_2bpp(const uint8_t *buf)
     const int W = s_prof->w, H = s_prof->h, row_bytes = s_prof->w / 4;
     uint8_t z = 0x00;
 
-    epd_cmd(0x04, &z, 0);                       /* 上电（同参考） */
+    if (epd_cmd(0x04, &z, 0) != ESP_OK) return -1; /* 上电（同参考） */
     if (epd_wait_busy(BUSY_TIMEOUT_REFRESH_MS) != 0) return -1;
 
     if (s_prof->linear) {
@@ -391,16 +408,19 @@ static int epd_write_frame_2bpp(const uint8_t *buf)
         if (ys < 0) ys = 0;
         if (ys > H - 1) ys = H - 1;
 
-        epd_set_window(W, ys, ys);
-        epd_cmd(0x10, &z, 0);                   /* 写 RAM */
+        if (epd_set_window(W, ys, ys) != 0) return -1;
+        if (epd_cmd(0x10, &z, 0) != ESP_OK) return -1; /* 写 RAM */
 
         /* vrot：面板的 180° 与用户的 180° 相抵，行内也不再镜像（直写）。 */
         if (s_vrot) memcpy(row, src, row_bytes);
         else        row_mirror(row, src, row_bytes, false);
-        gpio_set_level(s_pin_dc, 1);
-        gpio_set_level(s_pin_cs, 0);
-        esp_err_t err = spi_tx(row, row_bytes);
-        gpio_set_level(s_pin_cs, 1);
+        esp_err_t err = gpio_set_level(s_pin_dc, 1);
+        if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 0);
+        if (err == ESP_OK) err = spi_tx(row, row_bytes);
+        esp_err_t release_err = gpio_set_level(s_pin_cs, 1);
+        if (release_err != ESP_OK)
+            ESP_LOGE(TAG, "row CS release failed: %s", esp_err_to_name(release_err));
+        if (err == ESP_OK) err = release_err;
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "SPI tx failed: %s", esp_err_to_name(err));
             return -1;
@@ -431,15 +451,16 @@ static int epd_refresh(void)
 static int epd_power_off(void)
 {
     uint8_t z = 0x00;
-    epd_cmd(0x02, &z, 1);
+    if (epd_cmd(0x02, &z, 1) != ESP_OK) return -1;
     return epd_wait_busy(BUSY_TIMEOUT_REFRESH_MS);
 }
 
-void epd_panel_deep_sleep(void)
+int epd_panel_deep_sleep(void)
 {
     uint8_t z = 0xA5;
-    epd_cmd(0x07, &z, 1);
+    if (epd_cmd(0x07, &z, 1) != ESP_OK) return -1;
     vTaskDelay(pdMS_TO_TICKS(200));
+    return 0;
 }
 
 /* ================= 局部黑白快刷（R1.4.2，驱动层） =================
@@ -571,7 +592,7 @@ int epd_partial_apply(epd_partial_row_fn fn, void *ctx)
     static uint8_t row[MAX_ROW_BYTES];
 
     for (int pass = 0; pass < 2; pass++) {
-        epd_set_window(W, 0, H - 1);
+        if (epd_set_window(W, 0, H - 1) != 0) return -1;
         if (epd_cmd(0x10, NULL, 0) != ESP_OK) return -1;
 
         gpio_set_level(s_pin_dc, 1);
@@ -589,7 +610,7 @@ int epd_partial_apply(epd_partial_row_fn fn, void *ctx)
         if (err != ESP_OK) return -1;
 
         /* 刷新前把窗口再设一次：绝不能让 DRF 扫到别的范围。 */
-        epd_set_window(W, 0, H - 1);
+        if (epd_set_window(W, 0, H - 1) != 0) return -1;
         uint8_t z = 0x00;
         if (epd_cmd(0x12, &z, 1) != ESP_OK) return -1;
         if (epd_wait_drive(1500, 30000) != 0) return -1;
@@ -660,7 +681,7 @@ int epd_partial_selftest(int invert)
     part_test_ctx_t ctx = { .invert = invert, .rot = s_test_rot };
 
     if (epd_panel_init() != 0) return -1;    /* 唤醒 + 上电（默认 PSR/OTP LUT） */
-    epd_power_off();                         /* 装 LUT 前先断电，与参考顺序一致 */
+    if (epd_power_off() != 0) return -1;      /* 装 LUT 前先断电，与参考顺序一致 */
 
     int r = epd_part_profile_install();
     if (r == 0) {
@@ -671,8 +692,8 @@ int epd_partial_selftest(int invert)
     }
     if (r == 0) r = epd_partial_apply(part_test_row, &ctx);
 
-    epd_power_off();
-    epd_panel_deep_sleep();
+    if (epd_power_off() != 0) return -1;
+    if (epd_panel_deep_sleep() != 0) return -1;
     return r;
 }
 
@@ -696,10 +717,18 @@ int epd_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&out));
-    gpio_set_level(s_pin_rst, 1);
-    gpio_set_level(s_pin_cs, 1);
-    gpio_set_level(s_pin_dc, 0);
+    esp_err_t err = gpio_config(&out);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD output GPIO config failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+    err = gpio_set_level(s_pin_rst, 1);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_cs, 1);
+    if (err == ESP_OK) err = gpio_set_level(s_pin_dc, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD initial GPIO levels failed: %s", esp_err_to_name(err));
+        return -1;
+    }
 
     gpio_config_t in = {
         .pin_bit_mask = (1ULL << s_pin_busy),
@@ -708,7 +737,11 @@ int epd_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&in));
+    err = gpio_config(&in);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "EPD BUSY GPIO config failed: %s", esp_err_to_name(err));
+        return -1;
+    }
 
     spi_bus_config_t bus = {
         .mosi_io_num = s_pin_mosi,
@@ -718,7 +751,7 @@ int epd_init(void)
         .quadhd_io_num = -1,
         .max_transfer_sz = 4096,
     };
-    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+    err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_initialize: %s", esp_err_to_name(err));
         return -1;
@@ -733,6 +766,10 @@ int epd_init(void)
     err = spi_bus_add_device(SPI2_HOST, &dev, &s_spi);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_add_device: %s", esp_err_to_name(err));
+        /* 仅释放本次成功创建的总线；初始化失败可能是已有所有者，不能误释放。 */
+        esp_err_t cleanup_err = spi_bus_free(SPI2_HOST);
+        if (cleanup_err != ESP_OK)
+            ESP_LOGE(TAG, "spi_bus_free after add failure: %s", esp_err_to_name(cleanup_err));
         return -1;
     }
 
@@ -759,14 +796,14 @@ static int epd_cycle(const uint8_t *frame)
         if (epd_write_frame_2bpp(frame) != 0) continue;
         ESP_LOGI(TAG, "frame written in %lld ms", (long long)(now_ms() - t0));
 
-        epd_set_window(s_out_w, 0, s_out_h - 1);
+        if (epd_set_window(s_out_w, 0, s_out_h - 1) != 0) continue;
 
         t0 = now_ms();
         if (epd_refresh() != 0) continue;
         ESP_LOGI(TAG, "refresh cycle %lld ms", (long long)(now_ms() - t0));
 
-        epd_power_off();
-        return 0;
+        /* 波形已完成：收尾失败只向上返回，不进入下一次attempt重刷首图。 */
+        return epd_power_off();
     }
     ESP_LOGE(TAG, "display failed after 3 attempts");
     return -1;
@@ -814,29 +851,32 @@ int epd_clear_cycles(int cycles)
             int h_active = s_out_h;
             int w = s_out_w;
             int tx_bytes = w / 4;
-            epd_set_window(w, 0, h_active - 1);
-            epd_cmd(0x10, NULL, 0);
+            if (epd_set_window(w, 0, h_active - 1) != 0) return -1;
+            if (epd_cmd(0x10, NULL, 0) != ESP_OK) return -1;
             gpio_set_level(s_pin_dc, 1);
             gpio_set_level(s_pin_cs, 0);
-            for (int j = 0; j < h_active; j++) spi_tx(row, tx_bytes);
+            esp_err_t err = ESP_OK;
+            for (int j = 0; j < h_active && err == ESP_OK; j++) err = spi_tx(row, tx_bytes);
             gpio_set_level(s_pin_cs, 1);
+            if (err != ESP_OK) return -1;
         } else {
             uint8_t z = 0x00;
             for (int j = 0; j < H; j++) {
                 int ys = (j < H / 2) ? (j * 2) : (2 * (H - j) + s_lower_y_base);
                 if (ys < 0) ys = 0;
                 if (ys > H - 1) ys = H - 1;
-                epd_set_window(s_prof->w, ys, ys);
-                epd_cmd(0x10, &z, 0);
+                if (epd_set_window(s_prof->w, ys, ys) != 0) return -1;
+                if (epd_cmd(0x10, &z, 0) != ESP_OK) return -1;
                 gpio_set_level(s_pin_dc, 1);
                 gpio_set_level(s_pin_cs, 0);
-                spi_tx(row, row_bytes);
+                esp_err_t err = spi_tx(row, row_bytes);
                 gpio_set_level(s_pin_cs, 1);
+                if (err != ESP_OK) return -1;
             }
-            epd_set_window(s_prof->w, 0, H - 1);
+            if (epd_set_window(s_prof->w, 0, H - 1) != 0) return -1;
         }
         if (epd_refresh() != 0) return -1;
-        epd_power_off();
+        if (epd_power_off() != 0) return -1;
     }
     return 0;
 }

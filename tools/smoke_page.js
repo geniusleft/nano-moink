@@ -176,7 +176,7 @@ ok("R1.4.2 屏幕设置：上下颠倒搬进固件（页面不再转 180°）+ �
    /* 固件侧：字段 / NVS 键 / 驱动分支一条不少 */
    && settingsH.indexOf("uint8_t  vrot;") >= 0
    && settingsC.indexOf('store_u8("vrot", s_cfg.vrot);') >= 0
-   && settingsC.indexOf('read_u8("vrot",    &s_cfg.vrot);') >= 0
+   && /read_u8\("vrot",\s*&s_cfg\.vrot\)/.test(settingsC)
    && mainC.indexOf('kv_get(body, "vrot", v, sizeof(v))') >= 0
    && mainC.indexOf("epd_set_vrot(settings_get()->vrot != 0);") >= 0
    && epdDrvC.indexOf("void epd_set_vrot(bool on)") >= 0
@@ -651,10 +651,12 @@ const storeC = fs.readFileSync(path.join(__dirname, "..", "src", "store.c"), "ut
 const storeH = fs.readFileSync(path.join(__dirname, "..", "src", "store.h"), "utf8");
 const contract = fs.readFileSync(path.join(__dirname, "..", "docs", "CONTRACT.md"), "utf8");
 
-ok("P0 旧轮播 Web 路由退出，共享 store 仍在构建与启动路径",
+const appMain = mainC.slice(mainC.indexOf("void app_main(void)"));
+ok("P01 旧轮播 Web 路由退出，共享store保留但首图不读取图库",
    !/\.uri\s*=\s*"\/api\/carousel\//.test(mainC)
    && componentCmake.indexOf('"store.c"') >= 0
-   && mainC.indexOf("store_init();") >= 0);
+   && !/\bstore_init\s*\(/.test(appMain)
+   && /\bboot_card_show\s*\(/.test(appMain));
 ok("P0 旧 HTTP 路由容量配置退出，无路由注册",
    !/\bHTTPD_MAX_URI\b|max_uri_handlers|\bhttpd_register_uri_handler\s*\(/.test(mainC));
 ok("P0 旧 HTTP 服务栈配置与监听退出",
@@ -713,20 +715,22 @@ ok("R1.3.2 固件侧：按键消抖 + 单击/双击 + 20 s 长按",
    && mainC.indexOf("#define BTN_DEBOUNCE_N    3") >= 0
    && mainC.indexOf("#define BTN_DOUBLE_MS     400") >= 0
    && mainC.indexOf("if (++agree >= BTN_DEBOUNCE_N && stable != raw)") >= 0);
-ok("R1.3.2 固件侧：刷屏与按键解耦（UI 队列 + display_task）",
+ok("P01 历史UI队列实现保留，启动不创建按键或显示消费者",
    mainC.indexOf("static void display_task(void *arg)") >= 0
    && mainC.indexOf("static void ui_post(ui_event_t ev)") >= 0
    && mainC.indexOf("UI_EV_CAROUSEL_NEXT") >= 0
-   && mainC.indexOf("xQueueCreate(UI_QUEUE_LEN") >= 0
+   && mainC.indexOf("#define UI_QUEUE_LEN      4") >= 0
+   && !/\bxQueueCreate\s*\(/.test(appMain)
    && mainC.indexOf("xQueueReceive(s_ui_q") >= 0);
 ok("R1.3.2 固件侧：旧「唤醒即切图 / pending 未清」逻辑已移除",
    mainC.indexOf("bool pending = s_woken_by_btn") < 0
    && mainC.indexOf("waiting") < 0
    && mainC.indexOf("btn: single click (wake only)") >= 0);
-ok("R1.3.2 固件侧：按键任务早于 store_init、display_task 最后启动",
-   mainC.indexOf("xTaskCreate(button_task") >= 0
-   && mainC.indexOf("xTaskCreate(button_task") < mainC.indexOf("store_init();")
-   && mainC.indexOf("xTaskCreate(display_task") > mainC.indexOf("start_server()"));
+ok("P01 启动不创建旧任务，驱动和frame就绪后只提交一次首图",
+   !/\bxTaskCreate\s*\(/.test(appMain)
+   && appMain.indexOf("epd_init()") < appMain.indexOf("if (frame_init() != 0) return;")
+   && appMain.indexOf("if (frame_init() != 0) return;") < appMain.indexOf("boot_card_show()")
+   && (appMain.match(/\bboot_card_show\s*\(/g) || []).length === 1);
 ok("R1.3.0 页面：图库卡片 + 大图预览层元素",
    page.indexOf('id="galGrid"') >= 0 && page.indexOf('id="carouselClear"') >= 0
    && page.indexOf('id="prevOverlay"') >= 0 && page.indexOf('id="prevCanvas"') >= 0
@@ -767,14 +771,14 @@ ok("R1.3.2 固件侧：carousel_show 刷屏成功后才推进 cur（carousel_nex
    mainC.indexOf("if (frame_display_slot(slot) != 0)") >= 0
    && mainC.indexOf("store_meta_set(count, slot);") >= 0
    && mainC.indexOf("carousel_show((cur + 1) % count);") >= 0);
-ok("共享显示队列：保留历史页面按钮资产和串行切图，不要求旧 Web 路由",
+ok("P01 共享显示队列源码和页面资产保留，但不启动串行切图",
    page.indexOf('id="prevShow"') >= 0
    && page.indexOf('/api/carousel/show?slot=') >= 0
    && mainC.indexOf("case UI_EV_CAROUSEL_SHOW:") >= 0
    && mainC.indexOf("carousel_show(m.slot);") >= 0
-   && mainC.indexOf('xTaskCreate(display_task, "display"') >= 0
+   && !/\bxTaskCreate\s*\(/.test(appMain)
    && mainC.indexOf("ui_post_msg(UI_EV_CAROUSEL_SHOW, slot)") >= 0
-   && mainC.indexOf("sizeof(ui_msg_t)") >= 0);
+   && mainC.indexOf("} ui_msg_t;") >= 0);
 ok("R1.3.2 页面：设备信息显示「本次唤醒」",
    page.indexOf('id="i-wake"') >= 0
    && js.indexOf("wakeTxt") >= 0 && js.indexOf("j.wake_reason") >= 0);
@@ -782,11 +786,14 @@ ok("R1.3.2 契约：唤醒来源已写入 §6 与 /api/info 字段表",
    contract.indexOf("wake_reason") >= 0
    && contract.indexOf("按键 > 定时 > 其他") >= 0
    && contract.indexOf("`wake_bits`") >= 0);
-ok("R1.5.0 电源默认：有自锁=关机 / 无自锁=休眠 + 3 分钟（含一次性迁移）",
+ok("P01 保留电源默认与vrot归一，NVS只读且不执行旧迁移",
    settingsC.indexOf("MOINK_HAS_SELF_LOCK ? SETT_ACTION_OFF : SETT_ACTION_SLEEP,") >= 0
    && settingsC.indexOf(".sleep_s     = SETT_SLEEP_3MIN,") >= 0
-   && settingsC.indexOf('read_u8("def2", &def2);') >= 0
-   && settingsC.indexOf("defaults migrated") >= 0
+   && settingsC.indexOf("nvs_open(NVS_NS, NVS_READONLY") >= 0
+   && settingsC.indexOf('read_u8("def2", &def2);') < 0
+   && !/\bnvs_(?:set_\w+|commit|erase_\w+)\s*\(/.test(
+       settingsC.slice(settingsC.indexOf("esp_err_t settings_init(void)"),
+                       settingsC.indexOf("const moink_settings_t *settings_get")))
    && settingsC.indexOf("if (s_cfg.vrot) s_cfg.vrot = 1;") >= 0);
 ok("R1.3.3 固件侧：超时动作（休眠 / 关机）可配",
    settingsH.indexOf("#define SETT_ACTION_OFF") >= 0
@@ -799,10 +806,10 @@ ok("共享供电安全：保留自锁释放，旧空闲关机不再调用",
    && powerC.indexOf("void power_lock_release(void)") >= 0
    && powerC.indexOf("gpio_hold_dis((gpio_num_t)MOINK_PIN_SELF_LOCK)") >= 0
    && mainC.indexOf("power_self_lock_off();") < 0);
-ok("R1.3.3 固件侧：定时唤醒自动切图（默认开）",
+ok("P01 旧wake_show设置保留，不再按历史timer/auto设置追加显示",
    settingsC.indexOf(".wake_show   = 1") >= 0
-   && mainC.indexOf("s_wake_src == WAKE_SRC_TIMER && settings_get()->wake_show") >= 0
-   && mainC.indexOf("timer wake: auto carousel next") >= 0);
+   && !/\b(?:screen_init|screen_boot|screen_auto_enabled|ui_post|netdata_init|netif_sta_init|netif_sta_start)\s*\(/.test(appMain)
+   && !/\b(?:wake_show|wake_s|net_on)\b/.test(appMain));
 ok("R1.3.3 页面：电源管理（超时动作 + 唤醒后切图 + 自锁提示）",
    page.indexOf("超时动作") >= 0 && page.indexOf('id="actionSel"') >= 0
    && page.indexOf('id="wakeShow"') >= 0 && page.indexOf("自锁电路") >= 0
@@ -1362,7 +1369,7 @@ ok("共享局部快刷：LUT、整行带宽、动作位及 A1 自检保留，旧
    && epdDrvC.indexOf("epd_cmd(0x20, s_part_lut, sizeof(s_part_lut))") >= 0
    && epdDrvC.indexOf("int epd_partial_apply(epd_partial_row_fn fn, void *ctx)") >= 0
    /* 窗口固定整屏 + 行序与整帧相同（面板行 <- payload 行 + 整行 180°） */
-   && epdDrvC.indexOf("epd_set_window(W, 0, H - 1);") >= 0
+   && epdDrvC.indexOf("if (epd_set_window(W, 0, H - 1) != 0) return -1;") >= 0
    && epdDrvC.indexOf("fn(s_vrot ? j : (H - 1 - j), src, ctx);") >= 0
    && epdDrvC.indexOf("row_mirror(row, src, RB, false);") >= 0
    /* 反例：不许再出现任何自造的窗口换算（前几轮翻错就是它） */
@@ -1508,8 +1515,8 @@ ok("R1.4.3-14 看板导航去重 + 提示精简 + 默认不自动换页",
    && /data-l3="节奏"[\s\S]{0,900}id="tplSave"/.test(page)
    && /data-l3="操作"[\s\S]{0,900}id="tplSave"/.test(page) === false
    && mainC.indexOf("boot_wx_task") < 0            /* 开机不另开任务 / 不另算栈 */
-   && mainC.indexOf("(uintptr_t)20000") >= 0       /* 复用 wx_task，只多传等待时长 */
-   && mainC.indexOf("!screen_auto_enabled()") >= 0
+   && !/\bxTaskCreate\s*\(\s*wx_task/.test(appMain) /* P01不启动旧天气任务 */
+   && !/\b(?:screen_init|screen_boot|screen_auto_enabled)\s*\(/.test(appMain)
    && /"&auto=" \+ \(el\("tplMin"\) && \+el\("tplMin"\)\.value !== 0 \? "1" : "0"\)/.test(js));
 
 console.log(failed === 0 ? "SMOKE: ALL PASS" : ("SMOKE: " + failed + " FAILED"));

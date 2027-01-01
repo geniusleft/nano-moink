@@ -73,7 +73,7 @@ void frame_prealloc(void)
         ESP_LOGE(TAG, "scratch partition MISSING — 流式刷图不可用");
         return;
     }
-    ESP_LOGE(TAG, "frame sink: flash scratch @0x%06lx %lu KB, free heap %u",
+    ESP_LOGI(TAG, "frame sink: flash scratch @0x%06lx %lu KB, free heap %u",
              (unsigned long)s_scr->address,
              (unsigned long)(s_scr->size / 1024),
              (unsigned)esp_get_free_heap_size());
@@ -127,11 +127,20 @@ void frame_blob_unmap(void)
 int frame_blob_begin(size_t total)
 {
     if (!s_scr || !s_fb_mutex) return -1;
+    /* 必须容纳整帧及扇区对齐后的擦除范围；不能缩小擦除后继续写半帧。
+       加法先验界，避免异常长度回绕成小范围擦除。 */
+    if (total == 0 || total > s_scr->size || total > SIZE_MAX - 4095u) {
+        ESP_LOGE(TAG, "scratch frame size invalid: %lu", (unsigned long)total);
+        return -1;
+    }
+    size_t need = (total + 4095u) & ~(size_t)4095u;
+    if (need > s_scr->size) {
+        ESP_LOGE(TAG, "scratch aligned frame exceeds capacity");
+        return -1;
+    }
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(8000)) != pdTRUE) return -1;
 
     scr_unmap();                       /* 写之前必须解除映射 */
-    size_t need = (total + 4095u) & ~(size_t)4095u;   /* 对齐到 4 KB 扇区 */
-    if (need < 4096u || need > s_scr->size) need = s_scr->size;
     if (esp_partition_erase_range(s_scr, 0, need) != ESP_OK) {
         ESP_LOGE(TAG, "scratch erase failed");
         xSemaphoreGive(s_fb_mutex);
@@ -181,21 +190,36 @@ int frame_blob_commit_display(uint16_t w, uint16_t h)
     }
     scr_unmap();
     xSemaphoreGive(s_fb_mutex);
-    if (r == 0) epd_panel_deep_sleep();
+    if (r == 0) r = epd_panel_deep_sleep();
     return r;
 }
 
 /* ---------------- 生命周期 ---------------- */
 
-void frame_init(void)
+int frame_init(void)
 {
     frame_prealloc();          /* 正常情况下 app_main 已先调过，这里兜底 */
-    s_fb_mutex = xSemaphoreCreateMutex();
-    s_frame_ready = xSemaphoreCreateBinary();
+    if (!s_scr) return -1;
+
+    SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+    if (!mutex) {
+        ESP_LOGE(TAG, "frame mutex create failed");
+        return -1;
+    }
+    SemaphoreHandle_t ready = xSemaphoreCreateBinary();
+    if (!ready) {
+        ESP_LOGE(TAG, "frame ready semaphore create failed");
+        vSemaphoreDelete(mutex);
+        return -1;
+    }
+    /* 全部就绪才发布句柄；部分分配失败不留下可被误用的半初始化状态。 */
+    s_fb_mutex = mutex;
+    s_frame_ready = ready;
     s_fw = epd_profile()->w;
     s_fh = epd_profile()->h;
     ESP_LOGI(TAG, "frame sink ready (profile %ux%u)",
              (unsigned)s_fw, (unsigned)s_fh);
+    return 0;
 }
 
 void frame_wait(void)
@@ -225,7 +249,7 @@ int frame_display_now(void)
     xSemaphoreGive(s_fb_mutex);
     s_displaying = false;
     power_busy_end();
-    if (r == 0) epd_panel_deep_sleep();
+    if (r == 0) r = epd_panel_deep_sleep();
     return r;
 }
 
@@ -574,6 +598,6 @@ int frame_display_slot(int slot)
     int r = epd_display_2bpp_wh((const uint8_t *)p + 16, w, h);
     esp_partition_munmap(hh);
     xSemaphoreGive(s_fb_mutex);
-    if (r == 0) epd_panel_deep_sleep();
+    if (r == 0) r = epd_panel_deep_sleep();
     return r;
 }

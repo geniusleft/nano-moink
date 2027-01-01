@@ -10,8 +10,9 @@
  * 历史空闲/档期接口暂留兼容，不能重新启用主控深睡；面板休眠不受影响。
  */
 
-/* 配置唤醒键输入 + 电池 ADC。 */
-void power_init(void);
+/* 配置唤醒键输入 + 电池 ADC；GPIO失败返回非0。
+   FPC老排线失败仍初始化ADC，调用方须保留USB监测但停止首图。 */
+int power_init(void);
 
 /* 重置空闲计时（任何上传 / 请求都调用）。 */
 void power_activity(void);

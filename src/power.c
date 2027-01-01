@@ -117,7 +117,7 @@ static void power_adc_init(void)
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc, s_adc_ch, &c));
 }
 
-void power_init(void)
+int power_init(void)
 {
     const pin_cfg_t *p = settings_pins();
     s_wake_pin = p->v[PIN_IDX_WAKE];
@@ -129,14 +129,24 @@ void power_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&btn));
+    /* 首图必须知道按键脚是否配置成功；FPC老排线即使失败也要保留ADC，
+       否则已自锁或稍后补锁后，USB防倒灌监测将失去电压来源。 */
+    esp_err_t err = gpio_config(&btn);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wake GPIO config failed: %s", esp_err_to_name(err));
+#if !MOINK_FPC_OLD
+        return -1;
+#endif
+    }
 
     power_adc_init();
+    if (err != ESP_OK) return -1;
 
     ESP_LOGI(TAG, "wake btn GPIO%u, battery ADC GPIO%u (ADC1_CH%d)",
              s_wake_pin, p->v[PIN_IDX_ADC], (int)s_adc_ch);
 
     power_activity();
+    return 0;
 }
 
 void power_activity(void)
