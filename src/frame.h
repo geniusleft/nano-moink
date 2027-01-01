@@ -85,7 +85,8 @@ int frame_display_slot(int slot);
  *
  * total = 本次要写入的字节数。只擦「total 向上取整到 4 KB」那一段，不再整片
  * 擦 128 KB —— 擦除期间 cache 关闭、flash 不可访问，整片擦约 1.5 s，
- * 连续推图时第二张会在这 1.5 s 里拿不到锁。传 0 或超界按整片处理（兜底）。
+ * 连续推图时第二张会在这 1.5 s 里拿不到锁。total 为 0、超出 scratch 容量、
+ * 向上取整溢出或对齐后的范围超容量时返回 -1，不取锁、不解映射、不擦除。
  */
 int  frame_blob_begin(size_t total);
 int  frame_blob_append(const void *d, int n);
